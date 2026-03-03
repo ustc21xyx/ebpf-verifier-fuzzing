@@ -146,6 +146,29 @@ static void print_mutation_stats(const struct mutation_stats *st,
         printf("JIT DIVERGENCES:  %" PRIu64 "\n", st->jit_diff_divergences);
         printf("JIT load mismatch:%" PRIu64 "\n", st->jit_diff_load_mismatches);
     }
+    /* Unified verdict */
+    uint64_t confirmed = st->vprobe_inverted + st->vprobe_mismatch
+                       + st->witness_soundness_bugs
+                       + st->embed_soundness_bugs
+                       + st->jit_diff_divergences;
+    printf("=== Verdict ===\n");
+    printf("  Confirmed soundness bugs:  %" PRIu64 "\n", confirmed);
+    if (st->vprobe_inverted + st->vprobe_mismatch > 0)
+        printf("    Value Probe:  %" PRIu64 " (inverted=%" PRIu64 " mismatch=%" PRIu64 ")\n",
+               st->vprobe_inverted + st->vprobe_mismatch,
+               st->vprobe_inverted, st->vprobe_mismatch);
+    if (st->witness_soundness_bugs > 0)
+        printf("    Witness:      %" PRIu64 "\n", st->witness_soundness_bugs);
+    if (st->embed_soundness_bugs > 0)
+        printf("    Embedding:    %" PRIu64 "\n", st->embed_soundness_bugs);
+    if (st->jit_diff_divergences > 0)
+        printf("    JIT diff:     %" PRIu64 "\n", st->jit_diff_divergences);
+    if (confirmed == 0)
+        printf("    (none)\n");
+    printf("  Unconfirmed WF anomalies:  %" PRIu64 "\n",
+           st->wf_violations > (st->vprobe_inverted + st->vprobe_mismatch)
+           ? st->wf_violations - (st->vprobe_inverted + st->vprobe_mismatch)
+           : 0);
     printf("===================================\n");
 }
 
