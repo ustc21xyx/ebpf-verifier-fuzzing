@@ -106,3 +106,20 @@ fuzzing 应重点覆盖 verifier.c 中：
 - BPF selftests README: https://www.kernel.org/doc/readme/tools-testing-selftests-bpf-README.rst
 - Scannell eBPF fuzzing 实践: https://scannell.io/posts/ebpf-fuzzing/
 - pchaigno State of eBPF Fuzzing (LPC'24): https://pchaigno.github.io/assets/Linux%20Plumbers%202024%20Fuzzing%20eBPF.pdf
+
+## Multi-Agent Collaboration
+
+Two AI agents work on this repo on separate branches:
+- **`claude` branch** — Claude Code: oracles, parser, harness integration
+- **`codex` branch** — Codex: generators, mutation engine, scripts
+
+Workflow:
+- `master` is the stable base. Each agent works on its own branch.
+- **Before starting any task**, check what the other branch changed:
+  `git log --oneline master..codex` or `git log --oneline master..claude`
+  and `git diff master..codex -- <relevant files>` to understand new interfaces/changes.
+- After completing work, commit to your own branch.
+- The user merges branches to master when ready.
+
+Build & test: `make && sudo ./verifier_harness -n 100 -v`
+QEMU 5.11 VM: `ssh -p 10021 root@localhost`, repo at `/mnt/shared` via 9p.
