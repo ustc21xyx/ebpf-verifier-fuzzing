@@ -66,8 +66,8 @@ static inline int sysctl_write_int(const char *path, int val)
 {
     FILE *f = fopen(path, "w");
     if (!f) return -1;
-    fprintf(f, "%d\n", val);
-    fclose(f);
+    if (fprintf(f, "%d\n", val) < 0) { fclose(f); return -1; }
+    if (fclose(f) != 0) return -1;  /* catches I/O errors at flush */
     return 0;
 }
 

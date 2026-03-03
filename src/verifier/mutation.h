@@ -34,24 +34,26 @@ enum mutation_type {
     MUT_IMM_FLIP,      /* flip 1-3 bits in imm field */
     MUT_IMM_BOUNDARY,  /* replace imm with interesting boundary value */
     MUT_SWAP,          /* swap two body instructions */
-    MUT_ALU32_CHAIN,   /* insert ALU32 bitwise chain (targets CVE-2021-3490 pattern) */
-    MUT_BRANCH_REFINE, /* insert conditional branch for bounds refinement */
+    MUT_ALU32_CHAIN,     /* insert ALU32 bitwise chain (targets CVE-2021-3490 pattern) */
+    MUT_BRANCH_REFINE,   /* insert conditional branch for bounds refinement */
+    MUT_CONVERGE_PATHS,  /* insert diamond if-else-merge for state pruning */
     NUM_MUTATION_TYPES
 };
 
-/* Cumulative weights for mutation selection (total=120) */
+/* Cumulative weights for mutation selection (total=110) */
 static const int mutation_weights[NUM_MUTATION_TYPES] = {
-    18,  /* INSERT */
-    8,   /* DELETE */
+    20,  /* INSERT */
+    4,   /* DELETE (reduced: CONVERGE adds length, DELETE removes) */
     22,  /* REPLACE */
-    8,   /* SPLICE */
-    12,  /* IMM_FLIP */
-    8,   /* IMM_BOUNDARY */
-    8,   /* SWAP */
-    18,  /* ALU32_CHAIN — high weight for targeted stress */
-    18,  /* BRANCH_REFINE — high weight for refinement stress */
+    10,  /* SPLICE */
+    14,  /* IMM_FLIP */
+    10,  /* IMM_BOUNDARY */
+    10,  /* SWAP */
+    6,   /* ALU32_CHAIN — insert mixed ALU chain */
+    6,   /* BRANCH_REFINE — insert conditional branch */
+    8,   /* CONVERGE_PATHS — diamond if-else-merge */
 };
-#define MUTATION_TOTAL_WEIGHT 120
+#define MUTATION_TOTAL_WEIGHT 110
 
 static inline enum mutation_type pick_mutation(struct rng_state *rng)
 {
@@ -336,12 +338,9 @@ static inline void mutate_swap(struct mutation_buf *mb, struct rng_state *rng)
 }
 
 /*
- * ALU32_CHAIN: insert a 2-4 insn chain of mixed ALU32/ALU64 bitwise ops
- * at a random body position. Targets the scalar32_min_max_{and,or,xor}
- * early-return bug (CVE-2021-3490 class) and cross-domain sync issues.
- *
- * The chain uses the destination register from an existing instruction
- * to create realistic data dependencies.
+ * ALU32_CHAIN: insert a 2-4 insn chain of mixed ALU32/ALU64 ops at a
+ * random body position. Stresses cross-domain (32/64-bit) bounds
+ * synchronization by alternating register widths and op types.
  */
 static inline void mutate_alu32_chain(struct mutation_buf *mb,
                                        struct rng_state *rng)
@@ -364,23 +363,34 @@ static inline void mutate_alu32_chain(struct mutation_buf *mb,
     memmove(&mb->insns[pos + chain_len], &mb->insns[pos],
             (mb->len - pos) * sizeof(struct bpf_insn));
 
+    /* General ALU ops — covers bitwise, arithmetic, and shifts */
+    static const int chain_ops[] = {
+        BPF_AND, BPF_OR, BPF_XOR,       /* bitwise */
+        BPF_ADD, BPF_SUB,                /* arithmetic */
+        BPF_LSH, BPF_RSH, BPF_ARSH,     /* shifts */
+    };
+    #define NUM_CHAIN_OPS 8
+
     for (int i = 0; i < chain_len; i++) {
-        int bitwise_ops[] = { BPF_AND, BPF_OR, BPF_XOR };
-        int op = bitwise_ops[rng_range(rng, 3)];
-        int32_t imm = rng_interesting_imm(rng);
+        int op = chain_ops[rng_range(rng, NUM_CHAIN_OPS)];
+        int32_t imm;
+
+        /* Shifts need clamped immediates */
+        if (op == BPF_LSH || op == BPF_RSH || op == BPF_ARSH)
+            imm = (int32_t)rng_range(rng, 33);  /* 0-32 for ALU32 safety */
+        else
+            imm = rng_interesting_imm(rng);
 
         /* Alternate between ALU32 and ALU64 to stress 32/64 sync */
-        if (rng_range(rng, 3) == 0) {
-            /* ALU64 bitwise (1/3 chance) — sets 64-bit state */
+        if (rng_range(rng, 2) == 0)
             mb->insns[pos + i] = BPF_ALU64_IMM(op, dst, imm);
-        } else {
-            /* ALU32 bitwise (2/3 chance) — targets scalar32 bounds */
+        else
             mb->insns[pos + i] = BPF_ALU32_IMM(op, dst, imm);
-        }
     }
 
     mb->len += chain_len;
     mb->body_end += chain_len;
+    #undef NUM_CHAIN_OPS
 }
 
 /*
@@ -431,6 +441,88 @@ static inline void mutate_branch_refine(struct mutation_buf *mb,
 }
 
 /*
+ * CONVERGE_PATHS: insert a diamond if-else-merge pattern to create
+ * path convergence. Two execution paths modify the same register
+ * differently, then merge — forcing verifier state pruning via
+ * regsafe()/states_equal().
+ *
+ * Layout:  [cond_branch] [PATH_B...] [JA skip_A] [PATH_A...] [MERGE]
+ * - cond_branch taken → PATH_A; fall-through → PATH_B → JA → MERGE
+ * - Both paths modify target_reg with different ALU ops
+ */
+static inline void mutate_converge_paths(struct mutation_buf *mb,
+                                          struct rng_state *rng)
+{
+    int bl = body_len(mb);
+    int path_a_len = 1 + rng_range(rng, 3);  /* 1-3 insns */
+    int path_b_len = 1 + rng_range(rng, 3);  /* 1-3 insns */
+    int total_insert = 1 + path_b_len + 1 + path_a_len;  /* cond + B + JA + A */
+
+    if (bl <= 0 || mb->len + total_insert > CORPUS_MAX_INSNS) return;
+
+    int pos = mb->header_len + rng_range(rng, bl + 1);
+
+    /* Target register: both paths modify this (R6-R8) */
+    int target_reg = 6 + rng_range(rng, 3);
+    /* Condition register: used in the branch (any live reg) */
+    int cond_reg = (int[]){0, 2, 3, 4, 5, 6, 7, 8}[rng_range(rng, 8)];
+
+    /* Shift everything after pos right */
+    memmove(&mb->insns[pos + total_insert], &mb->insns[pos],
+            (mb->len - pos) * sizeof(struct bpf_insn));
+
+    int idx = pos;
+
+    /* 1. Conditional branch: taken → skip over PATH_B + JA → PATH_A */
+    int jmp_offset = path_b_len + 1;  /* skip PATH_B and the JA insn */
+    int op = jmp_ops[rng_range(rng, NUM_JMP_OPS)];
+    int use_jmp32 = (rng_range(rng, 3) < 2);
+    int32_t imm = rng_interesting_imm(rng);
+    if (use_jmp32)
+        mb->insns[idx] = BPF_JMP32_IMM(op, cond_reg, imm, (int16_t)jmp_offset);
+    else
+        mb->insns[idx] = BPF_JMP_IMM(op, cond_reg, imm, (int16_t)jmp_offset);
+    idx++;
+
+    /* 2. PATH_B: fall-through path — ALU ops on target_reg */
+    for (int i = 0; i < path_b_len; i++) {
+        int alu_op = mut_alu_ops[rng_range(rng, NUM_MUT_ALU_OPS)];
+        int32_t alu_imm = rng_interesting_imm(rng);
+        if (alu_op == BPF_LSH || alu_op == BPF_RSH || alu_op == BPF_ARSH)
+            alu_imm = (int32_t)rng_range(rng, 32);
+        else if (alu_op == BPF_DIV || alu_op == BPF_MOD)
+            alu_imm = (int32_t)(rng_range(rng, 255) + 1);
+        if (rng_range(rng, 2))
+            mb->insns[idx] = BPF_ALU32_IMM(alu_op, target_reg, alu_imm);
+        else
+            mb->insns[idx] = BPF_ALU64_IMM(alu_op, target_reg, alu_imm);
+        idx++;
+    }
+
+    /* 3. JA: unconditional jump over PATH_A to merge point */
+    mb->insns[idx] = BPF_JMP_A(path_a_len);
+    idx++;
+
+    /* 4. PATH_A: taken path — different ALU ops on same target_reg */
+    for (int i = 0; i < path_a_len; i++) {
+        int alu_op = mut_alu_ops[rng_range(rng, NUM_MUT_ALU_OPS)];
+        int32_t alu_imm = rng_interesting_imm(rng);
+        if (alu_op == BPF_LSH || alu_op == BPF_RSH || alu_op == BPF_ARSH)
+            alu_imm = (int32_t)rng_range(rng, 32);
+        else if (alu_op == BPF_DIV || alu_op == BPF_MOD)
+            alu_imm = (int32_t)(rng_range(rng, 255) + 1);
+        if (rng_range(rng, 2))
+            mb->insns[idx] = BPF_ALU32_IMM(alu_op, target_reg, alu_imm);
+        else
+            mb->insns[idx] = BPF_ALU64_IMM(alu_op, target_reg, alu_imm);
+        idx++;
+    }
+
+    mb->len += total_insert;
+    mb->body_end += total_insert;
+}
+
+/*
  * Apply a single mutation (dispatcher).
  */
 static inline void apply_mutation(struct mutation_buf *mb,
@@ -453,6 +545,7 @@ static inline void apply_mutation(struct mutation_buf *mb,
     case MUT_SWAP:           mutate_swap(mb, rng); break;
     case MUT_ALU32_CHAIN:    mutate_alu32_chain(mb, rng); break;
     case MUT_BRANCH_REFINE:  mutate_branch_refine(mb, rng); break;
+    case MUT_CONVERGE_PATHS: mutate_converge_paths(mb, rng); break;
     default: break;
     }
 }
@@ -598,11 +691,21 @@ static inline void repatch_jumps(struct mutation_buf *mb, struct rng_state *rng)
         if (cls != BPF_JMP && cls != BPF_JMP32)
             continue;
 
-        /* Skip unconditional JA, CALL, EXIT */
-        if (op == BPF_JA || op == BPF_CALL || op == BPF_EXIT)
+        /* Skip CALL, EXIT */
+        if (op == BPF_CALL || op == BPF_EXIT)
             continue;
 
-        /* This is a conditional jump — assign a valid forward offset */
+        /* Preserve valid non-zero offsets (e.g. diamond pattern jumps).
+         * Only randomize if offset is 0 (placeholder from random_body_insn)
+         * or if the target is out of bounds (broken by INSERT/DELETE). */
+        if (insn->off != 0) {
+            int target = i + 1 + insn->off;
+            if (target >= i + 1 && target <= mb->body_end)
+                continue;  /* valid offset, preserve it */
+            /* else: broken offset, fall through to repatch */
+        }
+
+        /* Placeholder (off=0) or broken jump — assign random forward offset */
         int max_off = mb->body_end - i - 1;
         if (max_off < 1) {
             insn->off = 0;

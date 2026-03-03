@@ -484,17 +484,14 @@ static void test_alu32_chain(void)
     int added = mb.len - orig_len;
     CHECK(added >= 2 && added <= 4, "should insert 2-4 instructions");
 
-    /* Check that inserted instructions are ALU ops */
+    /* Check that inserted instructions are ALU ops (any type) */
     int found_alu = 0;
     for (int i = mb.header_len; i < mb.body_end; i++) {
         uint8_t cls = mb.insns[i].code & 0x07;
-        if (cls == BPF_ALU || cls == BPF_ALU64) {
-            uint8_t op = mb.insns[i].code & 0xf0;
-            if (op == BPF_AND || op == BPF_OR || op == BPF_XOR)
-                found_alu++;
-        }
+        if (cls == BPF_ALU || cls == BPF_ALU64)
+            found_alu++;
     }
-    CHECK(found_alu >= 2, "should have at least 2 bitwise ALU insns in body");
+    CHECK(found_alu >= 2, "should have at least 2 ALU insns in body");
     PASS();
 }
 
@@ -526,6 +523,69 @@ static void test_branch_refine(void)
     PASS();
 }
 
+/* ── Test: CONVERGE_PATHS inserts diamond pattern ────────────────── */
+
+static void test_converge_paths(void)
+{
+    TEST("CONVERGE_PATHS inserts diamond if-else-merge");
+    struct mutation_buf mb;
+    build_test_program(&mb, 5);
+    int orig_len = mb.len;
+
+    struct rng_state rng;
+    rng_init(&rng, 42);
+    mutate_converge_paths(&mb, &rng);
+
+    int added = mb.len - orig_len;
+    CHECK(added >= 4 && added <= 8,
+          "should insert 4-8 instructions (cond + path_b + JA + path_a)");
+
+    /* Find conditional branch and JA in body */
+    int found_cond = 0, found_ja = 0;
+    for (int i = mb.header_len; i < mb.body_end; i++) {
+        uint8_t cls = mb.insns[i].code & 0x07;
+        uint8_t op = mb.insns[i].code & 0xf0;
+        if ((cls == BPF_JMP || cls == BPF_JMP32) &&
+            op != BPF_JA && op != BPF_CALL && op != BPF_EXIT) {
+            /* Conditional branch should have positive offset */
+            CHECK(mb.insns[i].off > 0,
+                  "conditional branch should have positive offset");
+            found_cond++;
+        }
+        if (cls == BPF_JMP && op == BPF_JA) {
+            CHECK(mb.insns[i].off > 0,
+                  "JA should have positive offset (skip path_a)");
+            found_ja++;
+        }
+    }
+    CHECK(found_cond >= 1, "should have at least 1 conditional branch");
+    CHECK(found_ja >= 1, "should have at least 1 JA (unconditional jump)");
+    PASS();
+}
+
+/* ── Test: repatch_jumps handles BPF_JA ──────────────────────────── */
+
+static void test_repatch_ja(void)
+{
+    TEST("repatch_jumps patches BPF_JA offsets");
+    struct mutation_buf mb;
+    build_test_program(&mb, 10);
+
+    /* Insert a JA with offset=0 in the body */
+    mb.insns[mb.header_len + 3] = BPF_JMP_A(0);
+
+    struct rng_state rng;
+    rng_init(&rng, 42);
+    repatch_jumps(&mb, &rng);
+
+    /* JA should now have a valid forward offset */
+    int16_t off = mb.insns[mb.header_len + 3].off;
+    int max_off = mb.body_end - (mb.header_len + 3) - 1;
+    CHECK(off >= 0, "JA offset should be non-negative");
+    CHECK(off <= max_off, "JA should not jump past body end");
+    PASS();
+}
+
 /* ── Main ────────────────────────────────────────────────────────── */
 
 int main(void)
@@ -542,6 +602,7 @@ int main(void)
     test_imm_boundary();
     test_alu32_chain();
     test_branch_refine();
+    test_converge_paths();
 
     printf("\n[Repair]\n");
     test_repair_div_by_zero();
@@ -551,6 +612,7 @@ int main(void)
 
     printf("\n[Jump repatch]\n");
     test_repatch_jumps();
+    test_repatch_ja();
 
     printf("\n[Corpus]\n");
     test_corpus_ordering();

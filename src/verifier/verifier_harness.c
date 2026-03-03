@@ -448,10 +448,15 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
         gi++;
     }
 
-    /* Detect JIT differential testing capability */
+    /* Detect JIT diff capability — prefer interpreter-vs-JIT over harden */
+    enum jit_diff_mode jit_mode = JIT_DIFF_HARDEN;
     if (jit_diff_enabled) {
-        if (!jit_diff_harden_available()) {
-            fprintf(stderr, "Warning: JIT harden toggling not available, "
+        if (jit_diff_interp_available()) {
+            jit_mode = JIT_DIFF_INTERP_JIT;
+        } else if (jit_diff_harden_available()) {
+            jit_mode = JIT_DIFF_HARDEN;
+        } else {
+            fprintf(stderr, "Warning: no JIT diff mode available, "
                             "disabling JIT diff\n");
             jit_diff_enabled = 0;
         }
@@ -473,7 +478,9 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
                use_random ? "random " : "");
         printf("  Oracle map fd: %d\n", oracle_map_fd);
         printf("  JIT diff: %s\n",
-               jit_diff_enabled ? "ENABLED (harden mode)" : "disabled");
+               jit_diff_enabled ?
+               (jit_mode == JIT_DIFF_INTERP_JIT ? "ENABLED (interp vs JIT)" :
+                "ENABLED (harden)") : "disabled");
         printf("  Press Ctrl+C to stop early\n\n");
     }
 
@@ -890,7 +897,7 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
             struct jit_diff_result jdiff = run_jit_diff_test(
                 gen.prog.insns, gen.prog.len,
                 oracle_map_fd, gen.num_oracle_points,
-                JIT_DIFF_HARDEN);
+                jit_mode);
             stats.jit_diff_tests++;
 
             if (jdiff.load_a_ok != jdiff.load_b_ok) {

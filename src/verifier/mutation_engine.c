@@ -394,7 +394,8 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                               const char *vlog_buf,
                               uint64_t seed,
                               struct mutation_stats *stats,
-                              int verbose, int quiet)
+                              int verbose, int quiet,
+                              enum jit_diff_mode jit_mode)
 {
     /* Layer 0: Well-formedness — collect ALL VP-eligible candidates */
     struct parsed_verifier_log plog;
@@ -554,7 +555,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
     /* Layer 3: JIT Differential */
     if (jit_diff_enabled) {
         struct jit_diff_result jdiff = run_jit_diff_test(
-            insns, insn_cnt, oracle_map_fd, 0, JIT_DIFF_HARDEN);
+            insns, insn_cnt, oracle_map_fd, 0, jit_mode);
         stats->jit_diff_tests++;
 
         if (jdiff.load_a_ok != jdiff.load_b_ok) {
@@ -672,11 +673,18 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
     static struct corpus corpus;
     corpus_init(&corpus);
 
-    /* Detect JIT diff capability */
-    if (jit_diff_enabled && !jit_diff_harden_available()) {
-        fprintf(stderr, "Warning: JIT harden toggling not available, "
-                        "disabling JIT diff\n");
-        jit_diff_enabled = 0;
+    /* Detect JIT diff capability — prefer interpreter-vs-JIT over harden */
+    enum jit_diff_mode jit_mode = JIT_DIFF_HARDEN;
+    if (jit_diff_enabled) {
+        if (jit_diff_interp_available()) {
+            jit_mode = JIT_DIFF_INTERP_JIT;
+        } else if (jit_diff_harden_available()) {
+            jit_mode = JIT_DIFF_HARDEN;
+        } else {
+            fprintf(stderr, "Warning: no JIT diff mode available, "
+                            "disabling JIT diff\n");
+            jit_diff_enabled = 0;
+        }
     }
 
     /* Ensure findings directory exists */
@@ -696,7 +704,9 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
         printf("  Starting seed: %lu\n", (unsigned long)start_seed);
         printf("  Complexity:    %d\n", complexity);
         printf("  KCOV:          %s\n", has_kcov ? "ENABLED" : "unavailable (fallback)");
-        printf("  JIT diff:      %s\n", jit_diff_enabled ? "ENABLED" : "disabled");
+        printf("  JIT diff:      %s\n", jit_diff_enabled ?
+               (jit_mode == JIT_DIFF_INTERP_JIT ? "ENABLED (interp vs JIT)" :
+                "ENABLED (harden)") : "disabled");
         printf("  Press Ctrl+C to stop early\n\n");
     }
 
@@ -732,11 +742,11 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
             gen_result_init(&gen);
             rng_init(&rng, seed);
 
-            int template_choice = rng_range(&rng, 5);
+            int template_choice = rng_range(&rng, 10);
             int rc;
-            if (template_choice < 3) {
+            if (template_choice < 8) {
                 rc = gen_random_body(&cfg, &gen, &rng);
-            } else if (template_choice < 4) {
+            } else if (template_choice < 9) {
                 rc = gen_alu32_bitwise(&cfg, &gen, &rng);
             } else {
                 rc = gen_32_64_boundary(&cfg, &gen, &rng);
@@ -872,7 +882,8 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
 
         /* ── Run oracle stack ────────────────────────────────────── */
         run_oracle_stack(prog_insns, prog_len, res.fd, oracle_map_fd,
-                          vlog.buf, seed, &stats, verbose, quiet);
+                          vlog.buf, seed, &stats, verbose, quiet,
+                          jit_mode);
 
         bpf_close_fd(res.fd);
 
