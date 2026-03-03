@@ -14,11 +14,12 @@ HARNESS_SRC = src/verifier/verifier_harness.c
 TEST_LOG_SRC = tests/test_log_parser.c
 TEST_GEN_SRC = tests/test_generators.c
 TEST_MUT_SRC = tests/test_mutation.c
+TEST_WIT_SRC = tests/test_soundness_witness.c
 
 # Targets
 .PHONY: all clean test harness
 
-all: verifier_harness tests/test_log_parser tests/test_generators tests/test_mutation
+all: verifier_harness tests/test_log_parser tests/test_generators tests/test_mutation tests/test_soundness_witness
 
 harness: verifier_harness
 
@@ -34,13 +35,17 @@ tests/test_generators: $(TEST_GEN_SRC) $(COMMON_SRC) $(GEN_SRC)
 tests/test_mutation: $(TEST_MUT_SRC) $(COMMON_SRC) $(GEN_SRC)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test: tests/test_log_parser tests/test_generators tests/test_mutation
+tests/test_soundness_witness: $(TEST_WIT_SRC) $(COMMON_SRC)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test: tests/test_soundness_witness tests/test_log_parser tests/test_generators tests/test_mutation
+	tests/test_soundness_witness
 	sudo tests/test_log_parser
 	sudo tests/test_generators
 	sudo tests/test_mutation
 
 clean:
-	rm -f verifier_harness tests/test_log_parser tests/test_generators tests/test_mutation
+	rm -f verifier_harness tests/test_log_parser tests/test_generators tests/test_mutation tests/test_soundness_witness
 
 # Quick fuzzing run (5000 iters)
 fuzz: verifier_harness

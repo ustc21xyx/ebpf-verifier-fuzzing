@@ -66,6 +66,15 @@ struct reg_state {
      * When false, 32-bit fields are at default (full range) and
      * cross-domain WF checks involving them should be skipped. */
     bool     explicit_32bit;
+
+    /* Per-field tracking: which 32-bit fields were explicitly parsed.
+     * Kernel 5.x conditionally omits 32-bit fields when they match
+     * 64-bit values or defaults. We need per-field tracking so
+     * unparsed fields can still be inferred from 64-bit values. */
+    bool     parsed_s32_min;
+    bool     parsed_s32_max;
+    bool     parsed_u32_min;
+    bool     parsed_u32_max;
 };
 
 /* ── Per-instruction verifier state snapshot ──────────────────────── */

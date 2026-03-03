@@ -3,6 +3,7 @@
 /tests/test_log_parser
 /tests/test_generators
 /tests/test_mutation
+/tests/test_soundness_witness
 
 # Runtime artifacts
 /findings/
@@ -30,3 +31,4 @@
 
 # PDF papers
 /papers/
+verifier_harness_vm

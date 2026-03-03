@@ -46,6 +46,7 @@ static void init_reg_state(struct reg_state *rs)
     rs->tnum_mask = UINT64_MAX;
     rs->present = false;
     rs->precise = false;
+    /* Per-field parsed flags already zeroed by memset */
 }
 
 static void init_insn_state(struct insn_state *is)
@@ -206,19 +207,23 @@ static void parse_scalar_fields(const char *start, const char *end,
         else if (name_len == 8 && strncmp(name_start, "s32_min", 7) == 0) {
             rs->s32_min_value = (int32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_s32_min = true;
         }
         else if (name_len == 8 && strncmp(name_start, "s32_max", 7) == 0) {
             rs->s32_max_value = (int32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_s32_max = true;
         }
         /* Unsigned 32-bit bounds */
         else if (name_len == 8 && strncmp(name_start, "u32_min", 7) == 0) {
             rs->u32_min_value = (uint32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_u32_min = true;
         }
         else if (name_len == 8 && strncmp(name_start, "u32_max", 7) == 0) {
             rs->u32_max_value = (uint32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_u32_max = true;
         }
         /* Old kernel (5.x) field names with _value suffix */
         else if (name_len == 10 && strncmp(name_start, "smin_value", 10) == 0) {
@@ -236,18 +241,22 @@ static void parse_scalar_fields(const char *start, const char *end,
         else if (name_len == 13 && strncmp(name_start, "s32_min_value", 13) == 0) {
             rs->s32_min_value = (int32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_s32_min = true;
         }
         else if (name_len == 13 && strncmp(name_start, "s32_max_value", 13) == 0) {
             rs->s32_max_value = (int32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_s32_max = true;
         }
         else if (name_len == 13 && strncmp(name_start, "u32_min_value", 13) == 0) {
             rs->u32_min_value = (uint32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_u32_min = true;
         }
         else if (name_len == 13 && strncmp(name_start, "u32_max_value", 13) == 0) {
             rs->u32_max_value = (uint32_t)parse_int(&p);
             rs->explicit_32bit = true;
+            rs->parsed_u32_max = true;
         }
         /* id, ref_obj_id, off, imm, etc. — skip */
         else {
@@ -426,24 +435,64 @@ static int parse_one_reg(const char **pp, struct insn_state *is)
                 if (rs->smax_value == INT64_MAX)
                     rs->smax_value = (int64_t)rs->umax_value;
             }
-            /* Infer 32-bit bounds from 64-bit when not explicitly set
-             * and 64-bit range fits in 32 bits.
+            /* Infer 32-bit bounds from 64-bit for fields not explicitly
+             * set in the log.
              *
-             * u32 inference is safe when umax <= UINT32_MAX (low 32 bits
-             * equal the full value).  s32 inference is only safe when the
-             * entire range fits in signed-32 positive, i.e. smax <= INT32_MAX.
-             * If the range spans the INT32 sign boundary, any s32 pattern
-             * is possible, so leave s32 at default [INT32_MIN, INT32_MAX]. */
-            if (!rs->explicit_32bit &&
-                rs->umax_value <= (uint64_t)UINT32_MAX) {
-                rs->u32_min_value = (uint32_t)rs->umin_value;
-                rs->u32_max_value = (uint32_t)rs->umax_value;
+             * Kernel 5.x conditionally omits 32-bit fields:
+             *   u32_min: omitted when u32_min == umin OR u32_min == 0
+             *   u32_max: omitted when u32_max == umax OR u32_max == UINT32_MAX
+             *   s32_min: omitted when s32_min == smin OR s32_min == INT32_MIN
+             *   s32_max: omitted when s32_max == smax OR s32_max == INT32_MAX
+             *
+             * When omitted and umax <= UINT32_MAX, the most likely value
+             * for u32_min is (uint32_t)umin (since it was omitted because
+             * u32_min == umin). Use per-field tracking to avoid overwriting
+             * fields that were explicitly parsed.
+             */
+            if (rs->umax_value <= (uint64_t)UINT32_MAX) {
+                /* Full 64-bit range fits in 32 bits → infer all u32/s32 */
+                if (!rs->parsed_u32_min)
+                    rs->u32_min_value = (uint32_t)rs->umin_value;
+                if (!rs->parsed_u32_max)
+                    rs->u32_max_value = (uint32_t)rs->umax_value;
                 if (rs->smax_value <= (int64_t)INT32_MAX &&
                     rs->smin_value >= (int64_t)INT32_MIN) {
-                    rs->s32_min_value = (int32_t)rs->smin_value;
-                    rs->s32_max_value = (int32_t)rs->smax_value;
+                    if (!rs->parsed_s32_min)
+                        rs->s32_min_value = (int32_t)rs->smin_value;
+                    if (!rs->parsed_s32_max)
+                        rs->s32_max_value = (int32_t)rs->smax_value;
                 }
-                /* else: leave s32 at default [INT32_MIN, INT32_MAX] */
+                /* Mark as having inferred 32-bit bounds for WF checking */
+                if (!rs->explicit_32bit &&
+                    (rs->u32_min_value != 0 ||
+                     rs->u32_max_value != UINT32_MAX))
+                    rs->explicit_32bit = true;
+            } else {
+                /* umax > UINT32_MAX — 64-bit range doesn't fit in 32 bits.
+                 * We can still infer some 32-bit fields from 64-bit values
+                 * based on the kernel's conditional printing rules.
+                 *
+                 * u32_min: omitted when u32_min == umin OR u32_min == 0.
+                 *   If umin <= UINT32_MAX, omission likely means u32_min == umin.
+                 * u32_max: omitted when u32_max == umax OR u32_max == UINT32_MAX.
+                 *   If umax > UINT32_MAX, u32_max != umax always. So omission
+                 *   means u32_max == UINT32_MAX, which is our default.
+                 * s32_min: omitted when s32_min == smin OR s32_min == INT32_MIN.
+                 *   If smin fits in int32, omission means s32_min == smin.
+                 * s32_max: omitted when s32_max == smax OR s32_max == INT32_MAX.
+                 *   If smax fits in int32, omission means s32_max == smax.
+                 */
+                if (!rs->parsed_u32_min &&
+                    rs->umin_value <= (uint64_t)UINT32_MAX)
+                    rs->u32_min_value = (uint32_t)rs->umin_value;
+                if (!rs->parsed_s32_min &&
+                    rs->smin_value >= (int64_t)INT32_MIN &&
+                    rs->smin_value <= (int64_t)INT32_MAX)
+                    rs->s32_min_value = (int32_t)rs->smin_value;
+                if (!rs->parsed_s32_max &&
+                    rs->smax_value >= (int64_t)INT32_MIN &&
+                    rs->smax_value <= (int64_t)INT32_MAX)
+                    rs->s32_max_value = (int32_t)rs->smax_value;
             }
         }
         else if (*p == '-' || isdigit((unsigned char)*p)) {

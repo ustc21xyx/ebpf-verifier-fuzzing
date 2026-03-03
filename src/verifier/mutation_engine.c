@@ -35,6 +35,7 @@
 #include "src/verifier/coverage.h"
 #include "src/verifier/mutation.h"
 #include "src/verifier/state_embedding.h"
+#include "src/verifier/soundness_witness.h"
 #include "src/jit/jit_diff.h"
 
 /* ── External running flag from harness ──────────────────────────── */
@@ -59,6 +60,12 @@ struct mutation_stats {
     /* Oracles */
     uint64_t wf_checks;
     uint64_t wf_violations;
+    uint64_t witness_attempts;
+    uint64_t witness_sink_reached;
+    uint64_t witness_sound;
+    uint64_t witness_soundness_bugs;
+    uint64_t witness_inconclusive;
+    uint64_t witness_errors;
     uint64_t embed_sound;
     uint64_t embed_soundness_bugs;
     uint64_t embed_completeness_bugs;
@@ -105,6 +112,13 @@ static void print_mutation_stats(const struct mutation_stats *st,
     printf("--- Well-formedness ---\n");
     printf("WF checks:        %" PRIu64 "\n", st->wf_checks);
     printf("WF VIOLATIONS:    %" PRIu64 "\n", st->wf_violations);
+    printf("--- Witness Oracle ---\n");
+    printf("Witness attempts: %" PRIu64 "\n", st->witness_attempts);
+    printf("Witness sink hit: %" PRIu64 "\n", st->witness_sink_reached);
+    printf("Witness sound:    %" PRIu64 "\n", st->witness_sound);
+    printf("WITNESS BUGS:     %" PRIu64 "\n", st->witness_soundness_bugs);
+    printf("Witness inconcl.: %" PRIu64 "\n", st->witness_inconclusive);
+    printf("Witness errors:   %" PRIu64 "\n", st->witness_errors);
     printf("--- State Embedding ---\n");
     printf("Embed sound:      %" PRIu64 "\n", st->embed_sound);
     printf("EMBED SOUNDNESS:  %" PRIu64 "\n", st->embed_soundness_bugs);
@@ -149,6 +163,49 @@ static void save_wf_violation(uint64_t seed, int insn_idx, int reg_num,
     fclose(f);
 }
 
+static void save_witness_result_mut(uint64_t seed,
+                                    const struct witness_result *wr,
+                                    const struct bpf_insn *insns, int insn_cnt,
+                                    const char *vlog_buf)
+{
+    const char *tag = (wr->verdict == WSO_SOUNDNESS_BUG) ? "mut_witness_bug" :
+                      (wr->verdict == WSO_SOUND) ? "mut_witness_sound" :
+                      (wr->verdict == WSO_INCONCLUSIVE) ? "mut_witness_inconclusive" :
+                      "mut_witness_error";
+
+    char fname[256];
+    snprintf(fname, sizeof(fname),
+             "findings/%s_%lu_insn%d_R%d.log",
+             tag, (unsigned long)seed,
+             wr->cand.insn_idx, wr->cand.reg_num);
+    FILE *f = fopen(fname, "w");
+    if (!f) return;
+
+    fprintf(f, "WITNESS ORACLE RESULT (mutation mode)\n");
+    fprintf(f, "Seed: %lu\n", (unsigned long)seed);
+    fprintf(f, "Verdict: %d\n", (int)wr->verdict);
+    fprintf(f, "Candidate: insn=%d reg=R%d wf=0x%x\n",
+            wr->cand.insn_idx, wr->cand.reg_num, wr->cand.wf_flags);
+    fprintf(f, "u32 range: [%u, %u]\n", wr->cand.u32_min, wr->cand.u32_max);
+    fprintf(f, "s32 range: [%d, %d]\n", wr->cand.s32_min, wr->cand.s32_max);
+    fprintf(f, "Marker: load_ok=%d run_err=%d retval=%u sink_reached=%d len=%d\n",
+            wr->marker_load_ok, wr->marker_run_err, wr->marker_retval,
+            wr->sink_reached, wr->marker_len);
+    fprintf(f, "Illegal: load_ok=%d len=%d\n",
+            wr->illegal_load_ok, wr->illegal_len);
+    if (wr->illegal_reject_reason[0])
+        fprintf(f, "Illegal reject reason: %s\n", wr->illegal_reject_reason);
+
+    fprintf(f, "\nProgram (%d insns):\n", insn_cnt);
+    for (int i = 0; i < insn_cnt; i++) {
+        fprintf(f, "  [%3d] code=0x%02x dst=%d src=%d off=%d imm=%d\n",
+                i, insns[i].code, insns[i].dst_reg,
+                insns[i].src_reg, insns[i].off, insns[i].imm);
+    }
+    fprintf(f, "\nVerifier log:\n%s\n", vlog_buf ? vlog_buf : "(none)");
+    fclose(f);
+}
+
 /* ── Oracle stack on accepted program ────────────────────────────── */
 
 static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
@@ -161,6 +218,9 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
     /* Layer 0: Well-formedness */
     struct parsed_verifier_log plog;
     int rc = parse_verifier_log(vlog_buf, &plog);
+    struct witness_candidate w_cand;
+    int have_w_cand = 0;
+
     if (rc == 0) {
         for (int j = 0; j < plog.num_insns; j++) {
             const struct insn_state *ist = &plog.insns[j];
@@ -173,6 +233,17 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                 int wf = check_reg_wellformedness(&ist->regs[r]);
                 if (wf != 0) {
                     stats->wf_violations++;
+                    if (!have_w_cand &&
+                        (wf & (WF_U32_ORDER | WF_S32_ORDER))) {
+                        w_cand.insn_idx = ist->insn_idx;
+                        w_cand.reg_num = r;
+                        w_cand.wf_flags = wf;
+                        w_cand.u32_min = ist->regs[r].u32_min_value;
+                        w_cand.u32_max = ist->regs[r].u32_max_value;
+                        w_cand.s32_min = ist->regs[r].s32_min_value;
+                        w_cand.s32_max = ist->regs[r].s32_max_value;
+                        have_w_cand = 1;
+                    }
                     if (!quiet) {
                         printf("\n!!! WF VIOLATION seed=%lu insn=%d R%d flags=0x%x !!!\n",
                                (unsigned long)seed, ist->insn_idx, r, wf);
@@ -183,6 +254,55 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                 }
             }
         }
+    }
+
+    /* WF-driven witness oracle for 32-bit range contradictions. */
+    if (have_w_cand) {
+        stats->witness_attempts++;
+        struct witness_result wr = run_witness_oracle(insns, insn_cnt, &w_cand);
+
+        if (wr.sink_reached)
+            stats->witness_sink_reached++;
+
+        switch (wr.verdict) {
+        case WSO_SOUND:
+            stats->witness_sound++;
+            if (verbose) {
+                printf("[witness] sound seed=%lu insn=%d R%d\n",
+                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
+            }
+            break;
+        case WSO_SOUNDNESS_BUG:
+            stats->witness_soundness_bugs++;
+            if (!quiet) {
+                printf("\n!!! WITNESS SOUNDNESS BUG at seed=%lu !!!\n",
+                       (unsigned long)seed);
+                printf("    Candidate: insn=%d R%d wf=0x%x u32=[%u,%u]\n",
+                       w_cand.insn_idx, w_cand.reg_num, w_cand.wf_flags,
+                       w_cand.u32_min, w_cand.u32_max);
+            }
+            break;
+        case WSO_INCONCLUSIVE:
+            stats->witness_inconclusive++;
+            if (verbose) {
+                printf("[witness] inconclusive seed=%lu insn=%d R%d "
+                       "(marker_load=%d run_err=%d retval=%u sink=%d illegal_load=%d)\n",
+                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num,
+                       wr.marker_load_ok, wr.marker_run_err, wr.marker_retval,
+                       wr.sink_reached, wr.illegal_load_ok);
+            }
+            break;
+        case WSO_ERROR:
+            stats->witness_errors++;
+            if (verbose) {
+                printf("[witness] error seed=%lu insn=%d R%d\n",
+                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
+            }
+            break;
+        }
+
+        if (wr.verdict == WSO_SOUNDNESS_BUG)
+            save_witness_result_mut(seed, &wr, insns, insn_cnt, vlog_buf);
     }
 
     /* Layer 2: State Embedding */
