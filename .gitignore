@@ -1,0 +1,32 @@
+# Build outputs
+/verifier_harness
+/tests/test_log_parser
+/tests/test_generators
+/tests/test_mutation
+
+# Runtime artifacts
+/findings/
+/configs/vm-*.log
+/configs/vm.pid
+
+# Local VM/rootfs artifacts
+/configs/rootfs.img
+/configs/rootfs.dir/
+/configs/rootfs.id_rsa
+/configs/rootfs.id_rsa.pub
+/configs/bzImage-*
+
+# Large reference repos
+/ref/
+
+# Editor/IDE
+.vscode/
+*.swp
+*~
+*.o
+
+# Claude internal
+.claude/
+
+# PDF papers
+/papers/

@@ -1,0 +1,557 @@
+/*
+ * mutation_engine.c — Coverage-guided mutation fuzzing loop
+ *
+ * Reference: Buzzer (Google) coverage_based.go strategy
+ *
+ * Two-phase loop:
+ *   Phase 1 (Seeding, first 5%): gen_random_body() to populate corpus
+ *   Phase 2 (Mutation, remaining 95%): mutate top corpus entries
+ *
+ * Coverage integration:
+ *   - KCOV wraps bpf_prog_load() to collect verifier code path PCs
+ *   - Programs with new PC bits or new XOR fingerprint enter corpus
+ *   - Without KCOV: all accepted programs enter corpus (fallback mode)
+ *
+ * Oracle stack runs on every accepted program:
+ *   - Layer 0: Well-formedness checks on parsed verifier state
+ *   - Layer 2: State embedding (SEV approach)
+ *   - Layer 3: JIT differential (harden mode)
+ */
+
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <time.h>
+#include <inttypes.h>
+#include <sys/stat.h>
+
+#include "src/common/ebpf_inst.h"
+#include "src/common/bpf_syscall.h"
+#include "src/common/verifier_log.h"
+#include "src/common/kcov.h"
+#include "src/generators/generator.h"
+#include "src/verifier/coverage.h"
+#include "src/verifier/mutation.h"
+#include "src/verifier/state_embedding.h"
+#include "src/jit/jit_diff.h"
+
+/* ── External running flag from harness ──────────────────────────── */
+
+extern volatile int running;
+extern int jit_diff_enabled;
+
+/* ── Statistics ──────────────────────────────────────────────────── */
+
+struct mutation_stats {
+    uint64_t total_iters;
+    uint64_t seed_iters;
+    uint64_t mutate_iters;
+    uint64_t fresh_iters;      /* random programs during mutation phase */
+    uint64_t accepted;
+    uint64_t rejected;
+    uint64_t mutations_applied;
+    /* Coverage */
+    uint64_t new_pc_bits;
+    uint64_t new_fingerprints;
+    uint64_t corpus_additions;
+    /* Oracles */
+    uint64_t wf_checks;
+    uint64_t wf_violations;
+    uint64_t embed_sound;
+    uint64_t embed_soundness_bugs;
+    uint64_t embed_completeness_bugs;
+    uint64_t embed_errors;
+    uint64_t jit_diff_tests;
+    uint64_t jit_diff_divergences;
+    uint64_t jit_diff_load_mismatches;
+    double   start_time;
+};
+
+static double mutation_now_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void print_mutation_stats(const struct mutation_stats *st,
+                                  const struct corpus *corpus,
+                                  const struct cov_bitmap *bm,
+                                  int has_kcov)
+{
+    double elapsed = mutation_now_sec() - st->start_time;
+    double rate = st->total_iters / (elapsed > 0 ? elapsed : 1);
+
+    printf("\n=== Mutation Fuzzing Statistics ===\n");
+    printf("Elapsed:          %.1f s\n", elapsed);
+    printf("Iterations:       %" PRIu64 " (%.1f/s)\n", st->total_iters, rate);
+    printf("  Seed phase:     %" PRIu64 "\n", st->seed_iters);
+    printf("  Mutate phase:   %" PRIu64 "\n", st->mutate_iters);
+    printf("  Fresh inject:   %" PRIu64 "\n", st->fresh_iters);
+    printf("Accepted:         %" PRIu64 " (%.1f%%)\n",
+           st->accepted,
+           st->total_iters > 0 ? 100.0 * st->accepted / st->total_iters : 0);
+    printf("Rejected:         %" PRIu64 "\n", st->rejected);
+    printf("Mutations applied:%" PRIu64 "\n", st->mutations_applied);
+    printf("--- Coverage ---\n");
+    printf("KCOV:             %s\n", has_kcov ? "ENABLED" : "fallback (no KCOV)");
+    printf("Bitmap bits:      %" PRIu64 "\n", bm->total_bits_set);
+    printf("New PC bits:      %" PRIu64 "\n", st->new_pc_bits);
+    printf("New fingerprints: %" PRIu64 "\n", st->new_fingerprints);
+    printf("Corpus size:      %d / %d\n", corpus->size, CORPUS_MAX_SIZE);
+    printf("Corpus additions: %" PRIu64 "\n", st->corpus_additions);
+    printf("--- Well-formedness ---\n");
+    printf("WF checks:        %" PRIu64 "\n", st->wf_checks);
+    printf("WF VIOLATIONS:    %" PRIu64 "\n", st->wf_violations);
+    printf("--- State Embedding ---\n");
+    printf("Embed sound:      %" PRIu64 "\n", st->embed_sound);
+    printf("EMBED SOUNDNESS:  %" PRIu64 "\n", st->embed_soundness_bugs);
+    printf("EMBED COMPLETE:   %" PRIu64 "\n", st->embed_completeness_bugs);
+    printf("Embed errors:     %" PRIu64 "\n", st->embed_errors);
+    if (jit_diff_enabled) {
+        printf("--- JIT Differential ---\n");
+        printf("JIT diff tests:   %" PRIu64 "\n", st->jit_diff_tests);
+        printf("JIT DIVERGENCES:  %" PRIu64 "\n", st->jit_diff_divergences);
+        printf("JIT load mismatch:%" PRIu64 "\n", st->jit_diff_load_mismatches);
+    }
+    printf("===================================\n");
+}
+
+/* ── Save WF violation ───────────────────────────────────────────── */
+
+static void save_wf_violation(uint64_t seed, int insn_idx, int reg_num,
+                               int wf_flags, const struct reg_state *rs,
+                               const char *vlog_buf)
+{
+    char fname[256];
+    snprintf(fname, sizeof(fname),
+             "findings/mut_wf_%lu_insn%d_R%d.log",
+             (unsigned long)seed, insn_idx, reg_num);
+    FILE *f = fopen(fname, "w");
+    if (!f) return;
+    fprintf(f, "WELL-FORMEDNESS VIOLATION (mutation mode)\n");
+    fprintf(f, "Seed: %lu\n", (unsigned long)seed);
+    fprintf(f, "Insn: %d, Register: R%d, Flags: 0x%x\n",
+            insn_idx, reg_num, wf_flags);
+    fprintf(f, "  smin=%" PRId64 " smax=%" PRId64 "\n",
+            rs->smin_value, rs->smax_value);
+    fprintf(f, "  umin=%" PRIu64 " umax=%" PRIu64 "\n",
+            rs->umin_value, rs->umax_value);
+    fprintf(f, "  s32_min=%d s32_max=%d\n",
+            rs->s32_min_value, rs->s32_max_value);
+    fprintf(f, "  u32_min=%u u32_max=%u\n",
+            rs->u32_min_value, rs->u32_max_value);
+    fprintf(f, "  tnum=(0x%" PRIx64 "; 0x%" PRIx64 ")\n",
+            rs->tnum_value, rs->tnum_mask);
+    fprintf(f, "\nVerifier log:\n%s\n", vlog_buf ? vlog_buf : "(none)");
+    fclose(f);
+}
+
+/* ── Oracle stack on accepted program ────────────────────────────── */
+
+static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
+                              int prog_fd, int oracle_map_fd,
+                              const char *vlog_buf,
+                              uint64_t seed,
+                              struct mutation_stats *stats,
+                              int verbose, int quiet)
+{
+    /* Layer 0: Well-formedness */
+    struct parsed_verifier_log plog;
+    int rc = parse_verifier_log(vlog_buf, &plog);
+    if (rc == 0) {
+        for (int j = 0; j < plog.num_insns; j++) {
+            const struct insn_state *ist = &plog.insns[j];
+            if (!ist->valid) continue;
+            for (int r = 0; r < MAX_BPF_REGS; r++) {
+                if (!ist->regs[r].present ||
+                    ist->regs[r].type != REG_SCALAR_VALUE)
+                    continue;
+                stats->wf_checks++;
+                int wf = check_reg_wellformedness(&ist->regs[r]);
+                if (wf != 0) {
+                    stats->wf_violations++;
+                    if (!quiet) {
+                        printf("\n!!! WF VIOLATION seed=%lu insn=%d R%d flags=0x%x !!!\n",
+                               (unsigned long)seed, ist->insn_idx, r, wf);
+                        print_reg_state(&ist->regs[r], r);
+                    }
+                    save_wf_violation(seed, ist->insn_idx, r, wf,
+                                       &ist->regs[r], vlog_buf);
+                }
+            }
+        }
+    }
+
+    /* Layer 2: State Embedding */
+    struct embedding_result emb = run_state_embedding(
+        insns, insn_cnt, prog_fd, oracle_map_fd);
+
+    switch (emb.verdict) {
+    case EMBED_SOUND:
+        stats->embed_sound++;
+        break;
+    case EMBED_SOUNDNESS_BUG:
+        stats->embed_soundness_bugs++;
+        if (!quiet) {
+            printf("\n!!! STATE EMBEDDING: SOUNDNESS BUG at seed=%lu !!!\n",
+                   (unsigned long)seed);
+            printf("    Expected fold: 0x%" PRIx64 "\n", emb.expected_fold);
+        }
+        {
+            char fname[256];
+            snprintf(fname, sizeof(fname),
+                     "findings/mut_embed_%lu.log",
+                     (unsigned long)seed);
+            FILE *f = fopen(fname, "w");
+            if (f) {
+                fprintf(f, "SOUNDNESS BUG (State Embedding, mutation mode)\n");
+                fprintf(f, "Seed: %lu\n", (unsigned long)seed);
+                fprintf(f, "Expected fold: 0x%" PRIx64 "\n", emb.expected_fold);
+                fprintf(f, "\nVerifier log:\n%s\n", vlog_buf ? vlog_buf : "(none)");
+                fclose(f);
+            }
+        }
+        break;
+    case EMBED_COMPLETENESS_BUG:
+        stats->embed_completeness_bugs++;
+        if (verbose)
+            printf("[embed] completeness bug at seed=%lu: %s\n",
+                   (unsigned long)seed, emb.reject_reason);
+        break;
+    case EMBED_ERROR:
+        stats->embed_errors++;
+        break;
+    }
+
+    /* Layer 3: JIT Differential */
+    if (jit_diff_enabled) {
+        struct jit_diff_result jdiff = run_jit_diff_test(
+            insns, insn_cnt, oracle_map_fd, 0, JIT_DIFF_HARDEN);
+        stats->jit_diff_tests++;
+
+        if (jdiff.load_a_ok != jdiff.load_b_ok) {
+            stats->jit_diff_load_mismatches++;
+            if (!quiet) {
+                printf("[jit-diff] load mismatch at seed=%lu\n",
+                       (unsigned long)seed);
+            }
+        }
+        if (jdiff.divergence) {
+            stats->jit_diff_divergences++;
+            if (!quiet) {
+                printf("\n!!! JIT DIVERGENCE at seed=%lu !!!\n",
+                       (unsigned long)seed);
+                printf("    Unhardened: 0x%x  Hardened: 0x%x\n",
+                       jdiff.retval_a, jdiff.retval_b);
+            }
+            char fname[256];
+            snprintf(fname, sizeof(fname),
+                     "findings/mut_jit_div_%lu.log",
+                     (unsigned long)seed);
+            FILE *f = fopen(fname, "w");
+            if (f) {
+                fprintf(f, "JIT DIVERGENCE (mutation mode)\n");
+                fprintf(f, "Seed: %lu\n", (unsigned long)seed);
+                fprintf(f, "Unhardened: 0x%x  Hardened: 0x%x\n",
+                        jdiff.retval_a, jdiff.retval_b);
+                fprintf(f, "\nProgram (%d insns):\n", insn_cnt);
+                for (int j = 0; j < insn_cnt; j++) {
+                    fprintf(f, "  [%3d] code=0x%02x dst=%d src=%d off=%d imm=%d\n",
+                            j, insns[j].code, insns[j].dst_reg,
+                            insns[j].src_reg, insns[j].off, insns[j].imm);
+                }
+                fprintf(f, "\nVerifier log:\n%s\n", vlog_buf ? vlog_buf : "(none)");
+                fclose(f);
+            }
+        }
+    }
+}
+
+/* ── Detect header_len and body_end in gen_random_body output ────── */
+
+/*
+ * gen_random_body generates:
+ *   Header: 8 MOV64_IMM (R0,R2-R8) + 1 STX_MEM = 9 insns
+ *   Body:   random instructions
+ *   Footer: MOV64_REG(R0, R6) + EXIT = 2 insns
+ *
+ * We detect header/footer boundaries by pattern matching.
+ */
+static int detect_header_len(const struct bpf_insn *insns, int len)
+{
+    /* Header is a sequence of MOV64_IMM followed by one STX_MEM.
+     * Count leading MOV64_IMM instructions. */
+    int i = 0;
+    while (i < len) {
+        uint8_t code = insns[i].code;
+        if (code == (BPF_ALU64 | BPF_MOV | BPF_K)) {
+            i++;
+        } else {
+            break;
+        }
+    }
+    /* Next should be STX_MEM (stack init) */
+    if (i < len && (insns[i].code & 0x07) == BPF_STX) {
+        i++;
+    }
+    return i;
+}
+
+static int detect_body_end(const struct bpf_insn *insns, int len)
+{
+    /* Footer is: MOV64_REG(R0, Rx) + EXIT at the end */
+    if (len >= 2) {
+        if (insns[len - 1].code == (BPF_JMP | BPF_EXIT) &&
+            insns[len - 2].code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
+            insns[len - 2].dst_reg == BPF_REG_0) {
+            return len - 2;
+        }
+    }
+    /* Fallback: footer is just EXIT */
+    if (len >= 1 && insns[len - 1].code == (BPF_JMP | BPF_EXIT)) {
+        return len - 1;
+    }
+    return len;
+}
+
+/* ── Main coverage-guided loop ───────────────────────────────────── */
+
+void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
+                                int complexity, int verbose, int quiet)
+{
+    /* Create oracle map */
+    int oracle_map_fd = bpf_create_oracle_map(64);
+    if (oracle_map_fd < 0) {
+        perror("Failed to create oracle map");
+        return;
+    }
+
+    /* Set up verifier log */
+    struct verifier_log vlog;
+    verifier_log_init(&vlog, 2);
+
+    /* Initialize KCOV */
+    struct kcov_handle kcov;
+    int has_kcov = (kcov_open(&kcov, 64 * 1024) == 0);
+
+    /* Initialize coverage tracking */
+    static struct cov_bitmap bitmap;  /* static: 32KB, avoid stack overflow */
+    cov_bitmap_init(&bitmap);
+
+    static struct fp_hashset fingerprints;  /* static: ~576KB */
+    fp_hashset_init(&fingerprints);
+
+    static struct corpus corpus;
+    corpus_init(&corpus);
+
+    /* Detect JIT diff capability */
+    if (jit_diff_enabled && !jit_diff_harden_available()) {
+        fprintf(stderr, "Warning: JIT harden toggling not available, "
+                        "disabling JIT diff\n");
+        jit_diff_enabled = 0;
+    }
+
+    /* Ensure findings directory exists */
+    mkdir("findings", 0755);
+
+    struct mutation_stats stats = {0};
+    stats.start_time = mutation_now_sec();
+
+    int seed_phase_end = num_iters / 20;  /* 5% seeding */
+    if (seed_phase_end < 100) seed_phase_end = 100;
+    if (seed_phase_end > num_iters) seed_phase_end = num_iters;
+
+    if (!quiet) {
+        printf("Starting coverage-guided mutation fuzzing...\n");
+        printf("  Iterations:    %d (seed: %d, mutate: %d)\n",
+               num_iters, seed_phase_end, num_iters - seed_phase_end);
+        printf("  Starting seed: %lu\n", (unsigned long)start_seed);
+        printf("  Complexity:    %d\n", complexity);
+        printf("  KCOV:          %s\n", has_kcov ? "ENABLED" : "unavailable (fallback)");
+        printf("  JIT diff:      %s\n", jit_diff_enabled ? "ENABLED" : "disabled");
+        printf("  Press Ctrl+C to stop early\n\n");
+    }
+
+    struct rng_state rng;
+    struct mutation_buf mut_buf;
+
+    for (int i = 0; i < num_iters && running; i++) {
+        uint64_t seed = start_seed + i;
+        rng_init(&rng, seed);
+
+        const struct bpf_insn *prog_insns;
+        int prog_len;
+        int header_len = 0, body_end_idx = 0;
+        int is_mutated = 0;
+
+        if (i < seed_phase_end) {
+            /* ── Phase 1: Seeding ────────────────────────────────── */
+            stats.seed_iters++;
+
+            struct gen_config cfg;
+            gen_config_default(&cfg);
+            cfg.seed = seed;
+            cfg.oracle_map_fd = -1;  /* no per-insn oracle for mutation mode */
+            cfg.complexity = complexity;
+
+            struct gen_result gen;
+            rng_init(&rng, seed);
+            int rc = gen_random_body(&cfg, &gen, &rng);
+            if (rc != 0) continue;
+
+            /* Copy to mutation buffer for uniform handling */
+            if (gen.prog.len > CORPUS_MAX_INSNS) continue;
+            memcpy(mut_buf.insns, gen.prog.insns,
+                   gen.prog.len * sizeof(struct bpf_insn));
+            mut_buf.len = gen.prog.len;
+            mut_buf.header_len = detect_header_len(gen.prog.insns, gen.prog.len);
+            mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len);
+
+            prog_insns = mut_buf.insns;
+            prog_len = mut_buf.len;
+            header_len = mut_buf.header_len;
+            body_end_idx = mut_buf.body_end;
+
+        } else {
+            /* ── Phase 2: Mutation ───────────────────────────────── */
+
+            /* 1/20 chance: inject fresh random program (escape local optima) */
+            if (corpus.size == 0 || rng_range(&rng, 20) == 0) {
+                stats.fresh_iters++;
+
+                struct gen_config cfg;
+                gen_config_default(&cfg);
+                cfg.seed = seed;
+                cfg.oracle_map_fd = -1;
+                cfg.complexity = complexity;
+
+                struct gen_result gen;
+                rng_init(&rng, seed);
+                int rc = gen_random_body(&cfg, &gen, &rng);
+                if (rc != 0) continue;
+
+                if (gen.prog.len > CORPUS_MAX_INSNS) continue;
+                memcpy(mut_buf.insns, gen.prog.insns,
+                       gen.prog.len * sizeof(struct bpf_insn));
+                mut_buf.len = gen.prog.len;
+                mut_buf.header_len = detect_header_len(gen.prog.insns, gen.prog.len);
+                mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len);
+            } else {
+                stats.mutate_iters++;
+
+                /* Pop highest-coverage parent from corpus */
+                struct corpus_entry *parent = corpus_pop(&corpus);
+                if (!parent) continue;
+
+                mutation_buf_from_corpus(&mut_buf, parent);
+
+                /* Apply 1-3 mutations + repair + repatch */
+                mutate_and_repair(&mut_buf, &corpus, &rng);
+                stats.mutations_applied++;
+                is_mutated = 1;
+            }
+
+            prog_insns = mut_buf.insns;
+            prog_len = mut_buf.len;
+            header_len = mut_buf.header_len;
+            body_end_idx = mut_buf.body_end;
+        }
+
+        stats.total_iters++;
+
+        /* ── Load program (with optional KCOV) ───────────────────── */
+        verifier_log_reset(&vlog);
+
+        if (has_kcov) {
+            kcov_reset(&kcov);
+            kcov_enable(&kcov);
+        }
+
+        struct prog_load_result res = bpf_prog_load(
+            BPF_PROG_TYPE_SOCKET_FILTER,
+            prog_insns, prog_len,
+            "GPL", &vlog);
+
+        if (has_kcov) {
+            kcov_disable(&kcov);
+        }
+
+        if (!res.accepted) {
+            stats.rejected++;
+            continue;
+        }
+        stats.accepted++;
+
+        /* ── Collect coverage ────────────────────────────────────── */
+        uint64_t new_bits = 0;
+        uint64_t fp = 0, cov_size = 0;
+        int is_interesting = 0;
+
+        if (has_kcov) {
+            uint64_t count = kcov_count(&kcov);
+            new_bits = coverage_process(&bitmap, kcov.buf + 1, count,
+                                         &fp, &cov_size);
+            if (new_bits > 0) {
+                stats.new_pc_bits += new_bits;
+                is_interesting = 1;
+            }
+            if (fp != 0 && fp_hashset_insert(&fingerprints, fp)) {
+                stats.new_fingerprints++;
+                is_interesting = 1;
+            }
+        } else {
+            /* No KCOV: in seed phase, all accepted programs are interesting.
+             * In mutation phase, 1/5 accepted programs enter corpus. */
+            if (i < seed_phase_end) {
+                is_interesting = 1;
+                cov_size = 1;  /* fake coverage to maintain heap order */
+            } else if (rng_range(&rng, 5) == 0) {
+                is_interesting = 1;
+                cov_size = 1;
+            }
+        }
+
+        /* Add to corpus if interesting */
+        if (is_interesting && prog_len <= CORPUS_MAX_INSNS) {
+            corpus_push(&corpus, prog_insns, prog_len,
+                        header_len, body_end_idx, fp, cov_size);
+            stats.corpus_additions++;
+        }
+
+        if (verbose && !quiet) {
+            printf("[%d] seed=%lu %s accepted (%d insns) "
+                   "cov=%" PRIu64 " new=%" PRIu64 " corpus=%d\n",
+                   i, (unsigned long)seed,
+                   is_mutated ? "mutated" : "fresh",
+                   prog_len, cov_size, new_bits, corpus.size);
+        }
+
+        /* ── Run oracle stack ────────────────────────────────────── */
+        run_oracle_stack(prog_insns, prog_len, res.fd, oracle_map_fd,
+                          vlog.buf, seed, &stats, verbose, quiet);
+
+        bpf_close_fd(res.fd);
+
+        /* ── Progress report ─────────────────────────────────────── */
+        if (!quiet && stats.total_iters % 1000 == 0) {
+            double elapsed = mutation_now_sec() - stats.start_time;
+            printf("[progress] %" PRIu64 " iters, %" PRIu64 " accepted, "
+                   "corpus=%d, cov_bits=%" PRIu64 ", "
+                   "wf=%" PRIu64 " (%.0f/s)\n",
+                   stats.total_iters, stats.accepted, corpus.size,
+                   bitmap.total_bits_set, stats.wf_violations,
+                   stats.total_iters / elapsed);
+        }
+    }
+
+    print_mutation_stats(&stats, &corpus, &bitmap, has_kcov);
+
+    /* Cleanup */
+    if (has_kcov)
+        kcov_close(&kcov);
+    verifier_log_free(&vlog);
+    close(oracle_map_fd);
+}
