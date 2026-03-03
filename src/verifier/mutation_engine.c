@@ -70,6 +70,7 @@ struct mutation_stats {
     uint64_t vprobe_attempts;
     uint64_t vprobe_inverted;
     uint64_t vprobe_mismatch;
+    uint64_t vprobe_cross_sign_gap;
     uint64_t vprobe_consistent;
     uint64_t vprobe_load_failed;
     uint64_t vprobe_run_failed;
@@ -131,6 +132,7 @@ static void print_mutation_stats(const struct mutation_stats *st,
     printf("VP attempts:      %" PRIu64 "\n", st->vprobe_attempts);
     printf("VP INVERTED:      %" PRIu64 "\n", st->vprobe_inverted);
     printf("VP MISMATCH:      %" PRIu64 "\n", st->vprobe_mismatch);
+    printf("VP CROSS-SIGN:    %" PRIu64 "\n", st->vprobe_cross_sign_gap);
     printf("VP consistent:    %" PRIu64 "\n", st->vprobe_consistent);
     printf("VP load failed:   %" PRIu64 "\n", st->vprobe_load_failed);
     printf("VP run failed:    %" PRIu64 "\n", st->vprobe_run_failed);
@@ -147,27 +149,30 @@ static void print_mutation_stats(const struct mutation_stats *st,
         printf("JIT load mismatch:%" PRIu64 "\n", st->jit_diff_load_mismatches);
     }
     /* Unified verdict */
-    uint64_t confirmed = st->vprobe_inverted + st->vprobe_mismatch
+    uint64_t vp_confirmed = st->vprobe_inverted + st->vprobe_mismatch;
+    uint64_t confirmed = vp_confirmed
                        + st->witness_soundness_bugs
                        + st->embed_soundness_bugs
                        + st->jit_diff_divergences;
     printf("=== Verdict ===\n");
     printf("  Confirmed soundness bugs:  %" PRIu64 "\n", confirmed);
-    if (st->vprobe_inverted + st->vprobe_mismatch > 0)
+    if (vp_confirmed > 0)
         printf("    Value Probe:  %" PRIu64 " (inverted=%" PRIu64 " mismatch=%" PRIu64 ")\n",
-               st->vprobe_inverted + st->vprobe_mismatch,
-               st->vprobe_inverted, st->vprobe_mismatch);
+               vp_confirmed, st->vprobe_inverted, st->vprobe_mismatch);
+    if (st->vprobe_cross_sign_gap > 0)
+        printf("    VP cross-sign gap: %" PRIu64 " (runtime in s/u gap)\n",
+               st->vprobe_cross_sign_gap);
     if (st->witness_soundness_bugs > 0)
         printf("    Witness:      %" PRIu64 "\n", st->witness_soundness_bugs);
     if (st->embed_soundness_bugs > 0)
         printf("    Embedding:    %" PRIu64 "\n", st->embed_soundness_bugs);
     if (st->jit_diff_divergences > 0)
         printf("    JIT diff:     %" PRIu64 "\n", st->jit_diff_divergences);
-    if (confirmed == 0)
+    if (confirmed == 0 && st->vprobe_cross_sign_gap == 0)
         printf("    (none)\n");
     printf("  Unconfirmed WF anomalies:  %" PRIu64 "\n",
-           st->wf_violations > (st->vprobe_inverted + st->vprobe_mismatch)
-           ? st->wf_violations - (st->vprobe_inverted + st->vprobe_mismatch)
+           st->wf_violations > (vp_confirmed + st->vprobe_cross_sign_gap)
+           ? st->wf_violations - (vp_confirmed + st->vprobe_cross_sign_gap)
            : 0);
     printf("===================================\n");
 }
@@ -247,6 +252,143 @@ static void save_witness_result_mut(uint64_t seed,
 
 /* ── Oracle stack on accepted program ────────────────────────────── */
 
+#define MAX_VP_CANDIDATES 8  /* max registers to VP per program */
+
+static void save_vp_finding(const char *tag, const char *label,
+                             uint64_t seed,
+                             const struct witness_candidate *cand,
+                             const struct vprobe_result *vp,
+                             const struct bpf_insn *insns, int insn_cnt,
+                             const char *vlog_buf)
+{
+    char fname[256];
+    snprintf(fname, sizeof(fname), "findings/%s_%lu_insn%d_R%d.log",
+             tag, (unsigned long)seed, cand->insn_idx, cand->reg_num);
+    FILE *f = fopen(fname, "w");
+    if (!f) return;
+    fprintf(f, "VALUE PROBE RESULT (mutation mode): %s\n", label);
+    fprintf(f, "Seed: %lu\n", (unsigned long)seed);
+    fprintf(f, "Candidate: insn=%d R%d wf=0x%x\n",
+            cand->insn_idx, cand->reg_num, cand->wf_flags);
+    if (vp->is_64bit) {
+        fprintf(f, "Runtime u64: 0x%" PRIx64 " (%" PRIu64 ") s64=%" PRId64 "\n",
+                vp->runtime_u64_val, vp->runtime_u64_val,
+                (int64_t)vp->runtime_u64_val);
+        fprintf(f, "Declared u64: [%" PRIu64 ", %" PRIu64 "]\n",
+                vp->declared_u64_min, vp->declared_u64_max);
+        fprintf(f, "Declared s64: [%" PRId64 ", %" PRId64 "]\n",
+                cand->s64_min, cand->s64_max);
+    } else {
+        fprintf(f, "Runtime u32: 0x%x (%u) s32=%d\n",
+                vp->runtime_u32_val, vp->runtime_u32_val,
+                (int32_t)vp->runtime_u32_val);
+        fprintf(f, "Declared u32: [%u, %u]\n",
+                vp->declared_u32_min, vp->declared_u32_max);
+        fprintf(f, "Declared s32: [%d, %d]\n",
+                cand->s32_min, cand->s32_max);
+    }
+    fprintf(f, "Program: %d insns\n", insn_cnt);
+    for (int k = 0; k < insn_cnt; k++) {
+        fprintf(f, "  [%3d] code=0x%02x dst=%d src=%d off=%d imm=%d\n",
+                k, insns[k].code, insns[k].dst_reg,
+                insns[k].src_reg, insns[k].off, insns[k].imm);
+    }
+    fprintf(f, "\nVerifier log:\n%s\n", vlog_buf ? vlog_buf : "(none)");
+    fclose(f);
+}
+
+static void process_vp_verdict(struct mutation_stats *stats,
+                                const struct vprobe_result *vp,
+                                const struct witness_candidate *cand,
+                                const struct bpf_insn *insns, int insn_cnt,
+                                uint64_t seed, const char *vlog_buf,
+                                int quiet, int is_64bit)
+{
+    const char *prefix = is_64bit ? "VP64" : "VP";
+
+    switch (vp->verdict) {
+    case VP_INVERTED_BOUNDS:
+        stats->vprobe_inverted++;
+        if (!quiet) {
+            if (is_64bit)
+                printf("  [%s] INVERTED seed=%lu insn=%d R%d "
+                       "actual=0x%" PRIx64 " decl=[%" PRIu64 ",%" PRIu64 "]\n",
+                       prefix, (unsigned long)seed, cand->insn_idx, cand->reg_num,
+                       vp->runtime_u64_val, vp->declared_u64_min, vp->declared_u64_max);
+            else
+                printf("  [%s] INVERTED BOUNDS seed=%lu insn=%d R%d "
+                       "actual=0x%x decl=[%u,%u]\n",
+                       prefix, (unsigned long)seed, cand->insn_idx, cand->reg_num,
+                       vp->runtime_u32_val, vp->declared_u32_min, vp->declared_u32_max);
+        }
+        break;
+    case VP_BOUNDS_MISMATCH:
+        stats->vprobe_mismatch++;
+        if (!quiet) {
+            if (is_64bit) {
+                printf("\n!!! %s MISMATCH seed=%lu insn=%d R%d !!!\n",
+                       prefix, (unsigned long)seed, cand->insn_idx, cand->reg_num);
+                printf("    Actual: 0x%" PRIx64 "\n", vp->runtime_u64_val);
+                printf("    Declared u64: [%" PRIu64 ", %" PRIu64 "]\n",
+                       vp->declared_u64_min, vp->declared_u64_max);
+            } else {
+                printf("\n!!! %s MISMATCH seed=%lu insn=%d R%d !!!\n",
+                       prefix, (unsigned long)seed, cand->insn_idx, cand->reg_num);
+                printf("    Actual: 0x%x (%u)\n",
+                       vp->runtime_u32_val, vp->runtime_u32_val);
+                printf("    Declared u32: [%u, %u]\n",
+                       vp->declared_u32_min, vp->declared_u32_max);
+            }
+        }
+        break;
+    case VP_CROSS_SIGN_GAP:
+        stats->vprobe_cross_sign_gap++;
+        if (!quiet) {
+            if (is_64bit)
+                printf("  [%s] CROSS-SIGN GAP seed=%lu insn=%d R%d "
+                       "actual=0x%" PRIx64 " (s64=%" PRId64 ") "
+                       "s64_decl=[%" PRId64 ",%" PRId64 "]\n",
+                       prefix, (unsigned long)seed, cand->insn_idx, cand->reg_num,
+                       vp->runtime_u64_val, (int64_t)vp->runtime_u64_val,
+                       cand->s64_min, cand->s64_max);
+            else
+                printf("  [%s] CROSS-SIGN GAP seed=%lu insn=%d R%d "
+                       "actual=0x%x (s32=%d) s32_decl=[%d,%d] u32_decl=[%u,%u]\n",
+                       prefix, (unsigned long)seed, cand->insn_idx, cand->reg_num,
+                       vp->runtime_u32_val, (int32_t)vp->runtime_u32_val,
+                       cand->s32_min, cand->s32_max,
+                       vp->declared_u32_min, vp->declared_u32_max);
+        }
+        break;
+    case VP_CONSISTENT:
+        stats->vprobe_consistent++;
+        break;
+    case VP_LOAD_FAILED:
+        stats->vprobe_load_failed++;
+        break;
+    case VP_RUN_FAILED:
+        stats->vprobe_run_failed++;
+        break;
+    case VP_ERROR:
+        stats->vprobe_errors++;
+        break;
+    }
+
+    /* Save finding */
+    if (vp->verdict == VP_INVERTED_BOUNDS || vp->verdict == VP_BOUNDS_MISMATCH
+        || vp->verdict == VP_CROSS_SIGN_GAP) {
+        const char *tag = (vp->verdict == VP_INVERTED_BOUNDS) ?
+                          "mut_vprobe_inverted" :
+                          (vp->verdict == VP_CROSS_SIGN_GAP) ?
+                          "mut_vprobe_crosssign" : "mut_vprobe_mismatch";
+        const char *label = (vp->verdict == VP_INVERTED_BOUNDS) ?
+                            "INVERTED BOUNDS" :
+                            (vp->verdict == VP_CROSS_SIGN_GAP) ?
+                            "CROSS-SIGN GAP" : "BOUNDS MISMATCH";
+        save_vp_finding(tag, label, seed, cand, vp, insns, insn_cnt, vlog_buf);
+    }
+}
+
 static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                               int prog_fd, int oracle_map_fd,
                               const char *vlog_buf,
@@ -254,11 +396,13 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                               struct mutation_stats *stats,
                               int verbose, int quiet)
 {
-    /* Layer 0: Well-formedness */
+    /* Layer 0: Well-formedness — collect ALL VP-eligible candidates */
     struct parsed_verifier_log plog;
     int rc = parse_verifier_log(vlog_buf, &plog);
-    struct witness_candidate w_cand;
-    int have_w_cand = 0;
+
+    struct witness_candidate vp_cands[MAX_VP_CANDIDATES];
+    int num_vp_cands = 0;
+    int first_witness_idx = -1;  /* index of first candidate for witness oracle */
 
     if (rc == 0) {
         for (int j = 0; j < plog.num_insns; j++) {
@@ -272,11 +416,16 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                 int wf = check_reg_wellformedness(&ist->regs[r]);
                 if (wf != 0) {
                     stats->wf_violations++;
-                    if (!have_w_cand &&
+                    /* Collect VP candidates (up to MAX_VP_CANDIDATES) */
+                    if (num_vp_cands < MAX_VP_CANDIDATES &&
                         (wf & (WF_U32_ORDER | WF_S32_ORDER |
-                               WF_U64_ORDER | WF_S64_ORDER))) {
-                        fill_candidate(&w_cand, ist, r, wf, &ist->regs[r]);
-                        have_w_cand = 1;
+                               WF_U64_ORDER | WF_S64_ORDER |
+                               WF_CROSS_SIGN_U32 | WF_CROSS_SIGN_U64))) {
+                        fill_candidate(&vp_cands[num_vp_cands], ist, r, wf,
+                                       &ist->regs[r]);
+                        if (first_witness_idx < 0)
+                            first_witness_idx = num_vp_cands;
+                        num_vp_cands++;
                     }
                     if (!quiet) {
                         printf("\n!!! WF VIOLATION seed=%lu insn=%d R%d flags=0x%x !!!\n",
@@ -290,10 +439,11 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
         }
     }
 
-    /* WF-driven witness oracle for 32-bit range contradictions. */
-    if (have_w_cand) {
+    /* Witness oracle on first candidate (slow — only run once per program) */
+    if (first_witness_idx >= 0) {
+        struct witness_candidate *w_cand = &vp_cands[first_witness_idx];
         stats->witness_attempts++;
-        struct witness_result wr = run_witness_oracle(insns, insn_cnt, &w_cand);
+        struct witness_result wr = run_witness_oracle(insns, insn_cnt, w_cand);
 
         if (wr.sink_reached)
             stats->witness_sink_reached++;
@@ -303,7 +453,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
             stats->witness_sound++;
             if (verbose) {
                 printf("[witness] sound seed=%lu insn=%d R%d\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
+                       (unsigned long)seed, w_cand->insn_idx, w_cand->reg_num);
             }
             break;
         case WSO_SOUNDNESS_BUG:
@@ -312,8 +462,8 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                 printf("\n!!! WITNESS SOUNDNESS BUG at seed=%lu !!!\n",
                        (unsigned long)seed);
                 printf("    Candidate: insn=%d R%d wf=0x%x u32=[%u,%u]\n",
-                       w_cand.insn_idx, w_cand.reg_num, w_cand.wf_flags,
-                       w_cand.u32_min, w_cand.u32_max);
+                       w_cand->insn_idx, w_cand->reg_num, w_cand->wf_flags,
+                       w_cand->u32_min, w_cand->u32_max);
             }
             break;
         case WSO_INCONCLUSIVE:
@@ -321,7 +471,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
             if (verbose) {
                 printf("[witness] inconclusive seed=%lu insn=%d R%d "
                        "(marker_load=%d run_err=%d retval=%u sink=%d illegal_load=%d)\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num,
+                       (unsigned long)seed, w_cand->insn_idx, w_cand->reg_num,
                        wr.marker_load_ok, wr.marker_run_err, wr.marker_retval,
                        wr.sink_reached, wr.illegal_load_ok);
             }
@@ -330,113 +480,33 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
             stats->witness_errors++;
             if (verbose) {
                 printf("[witness] error seed=%lu insn=%d R%d\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
+                       (unsigned long)seed, w_cand->insn_idx, w_cand->reg_num);
             }
             break;
         }
 
         if (wr.verdict == WSO_SOUNDNESS_BUG)
             save_witness_result_mut(seed, &wr, insns, insn_cnt, vlog_buf);
-
-        /* Value Probe: confirms WF violation with runtime value */
-        stats->vprobe_attempts++;
-        struct vprobe_result vp = run_value_probe(insns, insn_cnt, &w_cand);
-
-        switch (vp.verdict) {
-        case VP_INVERTED_BOUNDS:
-            stats->vprobe_inverted++;
-            if (!quiet) {
-                printf("  [VP] INVERTED BOUNDS seed=%lu insn=%d R%d "
-                       "actual=0x%x decl=[%u,%u]\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num,
-                       vp.runtime_u32_val, vp.declared_u32_min,
-                       vp.declared_u32_max);
-            }
-            break;
-        case VP_BOUNDS_MISMATCH:
-            stats->vprobe_mismatch++;
-            if (!quiet) {
-                printf("\n!!! VP BOUNDS MISMATCH seed=%lu insn=%d R%d !!!\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
-                printf("    Actual: 0x%x (%u)\n",
-                       vp.runtime_u32_val, vp.runtime_u32_val);
-                printf("    Declared u32: [%u, %u]\n",
-                       vp.declared_u32_min, vp.declared_u32_max);
-            }
-            break;
-        case VP_CONSISTENT:
-            stats->vprobe_consistent++;
-            break;
-        case VP_LOAD_FAILED:
-            stats->vprobe_load_failed++;
-            break;
-        case VP_RUN_FAILED:
-            stats->vprobe_run_failed++;
-            break;
-        case VP_ERROR:
-            stats->vprobe_errors++;
-            break;
-        }
-
-        if (vp.verdict == VP_INVERTED_BOUNDS || vp.verdict == VP_BOUNDS_MISMATCH) {
-            const char *tag = (vp.verdict == VP_INVERTED_BOUNDS) ?
-                              "mut_vprobe_inverted" : "mut_vprobe_mismatch";
-            char fname[256];
-            snprintf(fname, sizeof(fname), "findings/%s_%lu_insn%d_R%d.log",
-                     tag, (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
-            FILE *f = fopen(fname, "w");
-            if (f) {
-                fprintf(f, "VALUE PROBE RESULT (mutation mode): %s\n",
-                        vp.verdict == VP_INVERTED_BOUNDS ?
-                        "INVERTED BOUNDS" : "BOUNDS MISMATCH");
-                fprintf(f, "Seed: %lu\n", (unsigned long)seed);
-                fprintf(f, "Candidate: insn=%d R%d wf=0x%x\n",
-                        w_cand.insn_idx, w_cand.reg_num, w_cand.wf_flags);
-                fprintf(f, "Runtime u32: 0x%x (%u)\n",
-                        vp.runtime_u32_val, vp.runtime_u32_val);
-                fprintf(f, "Declared u32: [%u, %u]\n",
-                        vp.declared_u32_min, vp.declared_u32_max);
-                fprintf(f, "Program: %d insns\n", insn_cnt);
-                for (int k = 0; k < insn_cnt; k++) {
-                    fprintf(f, "  [%3d] code=0x%02x dst=%d src=%d off=%d imm=%d\n",
-                            k, insns[k].code, insns[k].dst_reg,
-                            insns[k].src_reg, insns[k].off, insns[k].imm);
-                }
-                fprintf(f, "\nVerifier log:\n%s\n", vlog_buf ? vlog_buf : "(none)");
-                fclose(f);
-            }
-        }
     }
 
-    /* 64-bit Value Probe for u64/s64 range inversions */
-    if (have_w_cand && (w_cand.wf_flags & (WF_U64_ORDER | WF_S64_ORDER))) {
-        stats->vprobe_attempts++;
-        struct vprobe_result vp64 = run_value_probe_64(insns, insn_cnt, &w_cand);
+    /* Value Probe on ALL candidates (fast — each is just load + test_run) */
+    for (int ci = 0; ci < num_vp_cands; ci++) {
+        struct witness_candidate *cand = &vp_cands[ci];
 
-        switch (vp64.verdict) {
-        case VP_INVERTED_BOUNDS:
-            stats->vprobe_inverted++;
-            if (!quiet) {
-                printf("  [VP64] INVERTED seed=%lu insn=%d R%d "
-                       "actual=0x%" PRIx64 " decl=[%" PRIu64 ",%" PRIu64 "]\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num,
-                       vp64.runtime_u64_val, vp64.declared_u64_min,
-                       vp64.declared_u64_max);
-            }
-            break;
-        case VP_BOUNDS_MISMATCH:
-            stats->vprobe_mismatch++;
-            if (!quiet) {
-                printf("\n!!! VP64 MISMATCH seed=%lu insn=%d R%d !!!\n",
-                       (unsigned long)seed, w_cand.insn_idx, w_cand.reg_num);
-            }
-            break;
-        case VP_CONSISTENT:
-            stats->vprobe_consistent++;
-            break;
-        default:
-            stats->vprobe_errors++;
-            break;
+        /* 32-bit VP for u32/s32 inversions and cross-sign */
+        if (cand->wf_flags & (WF_U32_ORDER | WF_S32_ORDER | WF_CROSS_SIGN_U32)) {
+            stats->vprobe_attempts++;
+            struct vprobe_result vp = run_value_probe(insns, insn_cnt, cand);
+            process_vp_verdict(stats, &vp, cand, insns, insn_cnt,
+                               seed, vlog_buf, quiet, 0);
+        }
+
+        /* 64-bit VP for u64/s64 inversions and cross-sign */
+        if (cand->wf_flags & (WF_U64_ORDER | WF_S64_ORDER | WF_CROSS_SIGN_U64)) {
+            stats->vprobe_attempts++;
+            struct vprobe_result vp64 = run_value_probe_64(insns, insn_cnt, cand);
+            process_vp_verdict(stats, &vp64, cand, insns, insn_cnt,
+                               seed, vlog_buf, quiet, 1);
         }
     }
 
@@ -644,6 +714,12 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
 
         if (i < seed_phase_end) {
             /* ── Phase 1: Seeding ────────────────────────────────── */
+            /*
+             * Mix template programs into seed phase for diversity:
+             *   60% random_body (broad coverage)
+             *   20% alu32_bitwise (targets ALU32 bounds bugs)
+             *   20% 32_64_boundary (targets cross-domain sync)
+             */
             stats.seed_iters++;
 
             struct gen_config cfg;
@@ -653,8 +729,18 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
             cfg.complexity = complexity;
 
             struct gen_result gen;
+            gen_result_init(&gen);
             rng_init(&rng, seed);
-            int rc = gen_random_body(&cfg, &gen, &rng);
+
+            int template_choice = rng_range(&rng, 5);
+            int rc;
+            if (template_choice < 3) {
+                rc = gen_random_body(&cfg, &gen, &rng);
+            } else if (template_choice < 4) {
+                rc = gen_alu32_bitwise(&cfg, &gen, &rng);
+            } else {
+                rc = gen_32_64_boundary(&cfg, &gen, &rng);
+            }
             if (rc != 0) continue;
 
             /* Copy to mutation buffer for uniform handling */

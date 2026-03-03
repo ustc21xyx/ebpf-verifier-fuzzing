@@ -34,20 +34,24 @@ enum mutation_type {
     MUT_IMM_FLIP,      /* flip 1-3 bits in imm field */
     MUT_IMM_BOUNDARY,  /* replace imm with interesting boundary value */
     MUT_SWAP,          /* swap two body instructions */
+    MUT_ALU32_CHAIN,   /* insert ALU32 bitwise chain (targets CVE-2021-3490 pattern) */
+    MUT_BRANCH_REFINE, /* insert conditional branch for bounds refinement */
     NUM_MUTATION_TYPES
 };
 
-/* Cumulative weights for mutation selection (total=100) */
+/* Cumulative weights for mutation selection (total=120) */
 static const int mutation_weights[NUM_MUTATION_TYPES] = {
-    20,  /* INSERT */
-    10,  /* DELETE */
-    25,  /* REPLACE */
-    10,  /* SPLICE */
-    15,  /* IMM_FLIP */
-    10,  /* IMM_BOUNDARY */
-    10,  /* SWAP */
+    18,  /* INSERT */
+    8,   /* DELETE */
+    22,  /* REPLACE */
+    8,   /* SPLICE */
+    12,  /* IMM_FLIP */
+    8,   /* IMM_BOUNDARY */
+    8,   /* SWAP */
+    18,  /* ALU32_CHAIN — high weight for targeted stress */
+    18,  /* BRANCH_REFINE — high weight for refinement stress */
 };
-#define MUTATION_TOTAL_WEIGHT 100
+#define MUTATION_TOTAL_WEIGHT 120
 
 static inline enum mutation_type pick_mutation(struct rng_state *rng)
 {
@@ -332,6 +336,101 @@ static inline void mutate_swap(struct mutation_buf *mb, struct rng_state *rng)
 }
 
 /*
+ * ALU32_CHAIN: insert a 2-4 insn chain of mixed ALU32/ALU64 bitwise ops
+ * at a random body position. Targets the scalar32_min_max_{and,or,xor}
+ * early-return bug (CVE-2021-3490 class) and cross-domain sync issues.
+ *
+ * The chain uses the destination register from an existing instruction
+ * to create realistic data dependencies.
+ */
+static inline void mutate_alu32_chain(struct mutation_buf *mb,
+                                       struct rng_state *rng)
+{
+    int bl = body_len(mb);
+    if (bl <= 0 || mb->len + 4 > CORPUS_MAX_INSNS) return;
+
+    int pos = mb->header_len + rng_range(rng, bl + 1);
+
+    /* Pick a register to stress (prefer R6-R8) */
+    int dst = 6 + rng_range(rng, 3);
+
+    /* Generate 2-4 instruction chain */
+    int chain_len = 2 + rng_range(rng, 3);
+    if (mb->len + chain_len > CORPUS_MAX_INSNS)
+        chain_len = CORPUS_MAX_INSNS - mb->len;
+    if (chain_len <= 0) return;
+
+    /* Shift everything after pos right */
+    memmove(&mb->insns[pos + chain_len], &mb->insns[pos],
+            (mb->len - pos) * sizeof(struct bpf_insn));
+
+    for (int i = 0; i < chain_len; i++) {
+        int bitwise_ops[] = { BPF_AND, BPF_OR, BPF_XOR };
+        int op = bitwise_ops[rng_range(rng, 3)];
+        int32_t imm = rng_interesting_imm(rng);
+
+        /* Alternate between ALU32 and ALU64 to stress 32/64 sync */
+        if (rng_range(rng, 3) == 0) {
+            /* ALU64 bitwise (1/3 chance) — sets 64-bit state */
+            mb->insns[pos + i] = BPF_ALU64_IMM(op, dst, imm);
+        } else {
+            /* ALU32 bitwise (2/3 chance) — targets scalar32 bounds */
+            mb->insns[pos + i] = BPF_ALU32_IMM(op, dst, imm);
+        }
+    }
+
+    mb->len += chain_len;
+    mb->body_end += chain_len;
+}
+
+/*
+ * BRANCH_REFINE: insert a conditional branch that creates an opportunity
+ * for bounds refinement. Targets regs_refine_cond_op() and the
+ * subsequent reg_bounds_sync() call.
+ *
+ * Pattern: if (wR <op> imm) goto +N
+ * The fall-through path gets tighter bounds, the taken path gets
+ * complementary bounds. This stresses the verifier's path-sensitive
+ * bounds narrowing logic.
+ */
+static inline void mutate_branch_refine(struct mutation_buf *mb,
+                                          struct rng_state *rng)
+{
+    int bl = body_len(mb);
+    if (bl <= 0 || mb->len + 1 > CORPUS_MAX_INSNS) return;
+
+    int pos = mb->header_len + rng_range(rng, bl + 1);
+
+    /* Pick a register that's likely live */
+    int reg = (int[]){0, 2, 3, 4, 5, 6, 7, 8}[rng_range(rng, 8)];
+
+    /* Pick comparison op — mix signed/unsigned and 32/64-bit */
+    int jmp_ops_mixed[] = {
+        BPF_JGT, BPF_JGE, BPF_JLT, BPF_JLE,    /* unsigned */
+        BPF_JSGT, BPF_JSGE, BPF_JSLT, BPF_JSLE,  /* signed */
+        BPF_JEQ, BPF_JNE, BPF_JSET                /* equality/bitset */
+    };
+    int op = jmp_ops_mixed[rng_range(rng, 11)];
+    int32_t imm = rng_interesting_imm(rng);
+
+    /* Use JMP32 2/3 of the time to stress 32-bit path refinement */
+    int use_jmp32 = (rng_range(rng, 3) < 2);
+
+    /* Insert: shift right by 1 */
+    memmove(&mb->insns[pos + 1], &mb->insns[pos],
+            (mb->len - pos) * sizeof(struct bpf_insn));
+
+    /* offset=0 placeholder, repatch_jumps will fix it */
+    if (use_jmp32)
+        mb->insns[pos] = BPF_JMP32_IMM(op, reg, imm, 0);
+    else
+        mb->insns[pos] = BPF_JMP_IMM(op, reg, imm, 0);
+
+    mb->len++;
+    mb->body_end++;
+}
+
+/*
  * Apply a single mutation (dispatcher).
  */
 static inline void apply_mutation(struct mutation_buf *mb,
@@ -345,13 +444,15 @@ static inline void apply_mutation(struct mutation_buf *mb,
         mt = MUT_REPLACE;
 
     switch (mt) {
-    case MUT_INSERT:       mutate_insert(mb, rng); break;
-    case MUT_DELETE:        mutate_delete(mb, rng); break;
-    case MUT_REPLACE:       mutate_replace(mb, rng); break;
-    case MUT_SPLICE:        mutate_splice(mb, corpus, rng); break;
-    case MUT_IMM_FLIP:      mutate_imm_flip(mb, rng); break;
-    case MUT_IMM_BOUNDARY:  mutate_imm_boundary(mb, rng); break;
-    case MUT_SWAP:          mutate_swap(mb, rng); break;
+    case MUT_INSERT:        mutate_insert(mb, rng); break;
+    case MUT_DELETE:         mutate_delete(mb, rng); break;
+    case MUT_REPLACE:        mutate_replace(mb, rng); break;
+    case MUT_SPLICE:         mutate_splice(mb, corpus, rng); break;
+    case MUT_IMM_FLIP:       mutate_imm_flip(mb, rng); break;
+    case MUT_IMM_BOUNDARY:   mutate_imm_boundary(mb, rng); break;
+    case MUT_SWAP:           mutate_swap(mb, rng); break;
+    case MUT_ALU32_CHAIN:    mutate_alu32_chain(mb, rng); break;
+    case MUT_BRANCH_REFINE:  mutate_branch_refine(mb, rng); break;
     default: break;
     }
 }

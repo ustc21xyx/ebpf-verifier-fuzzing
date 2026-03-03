@@ -468,6 +468,64 @@ static void test_header_footer_preserved(void)
     PASS();
 }
 
+/* ── Test: ALU32_CHAIN inserts 2-4 ALU32/ALU64 instructions ──────── */
+
+static void test_alu32_chain(void)
+{
+    TEST("ALU32_CHAIN inserts 2-4 ALU insns");
+    struct mutation_buf mb;
+    build_test_program(&mb, 5);
+    int orig_len = mb.len;
+
+    struct rng_state rng;
+    rng_init(&rng, 42);
+    mutate_alu32_chain(&mb, &rng);
+
+    int added = mb.len - orig_len;
+    CHECK(added >= 2 && added <= 4, "should insert 2-4 instructions");
+
+    /* Check that inserted instructions are ALU ops */
+    int found_alu = 0;
+    for (int i = mb.header_len; i < mb.body_end; i++) {
+        uint8_t cls = mb.insns[i].code & 0x07;
+        if (cls == BPF_ALU || cls == BPF_ALU64) {
+            uint8_t op = mb.insns[i].code & 0xf0;
+            if (op == BPF_AND || op == BPF_OR || op == BPF_XOR)
+                found_alu++;
+        }
+    }
+    CHECK(found_alu >= 2, "should have at least 2 bitwise ALU insns in body");
+    PASS();
+}
+
+/* ── Test: BRANCH_REFINE inserts a conditional branch ────────────── */
+
+static void test_branch_refine(void)
+{
+    TEST("BRANCH_REFINE inserts a conditional branch");
+    struct mutation_buf mb;
+    build_test_program(&mb, 5);
+    int orig_len = mb.len;
+
+    struct rng_state rng;
+    rng_init(&rng, 42);
+    mutate_branch_refine(&mb, &rng);
+
+    CHECK(mb.len == orig_len + 1, "should insert exactly 1 instruction");
+
+    /* Find the inserted branch */
+    int found_jmp = 0;
+    for (int i = mb.header_len; i < mb.body_end; i++) {
+        uint8_t cls = mb.insns[i].code & 0x07;
+        uint8_t op = mb.insns[i].code & 0xf0;
+        if ((cls == BPF_JMP || cls == BPF_JMP32) &&
+            op != BPF_JA && op != BPF_CALL && op != BPF_EXIT)
+            found_jmp++;
+    }
+    CHECK(found_jmp >= 1, "should have at least 1 conditional branch in body");
+    PASS();
+}
+
 /* ── Main ────────────────────────────────────────────────────────── */
 
 int main(void)
@@ -482,6 +540,8 @@ int main(void)
     test_swap_preserves_length();
     test_imm_flip();
     test_imm_boundary();
+    test_alu32_chain();
+    test_branch_refine();
 
     printf("\n[Repair]\n");
     test_repair_div_by_zero();
