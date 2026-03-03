@@ -928,6 +928,13 @@ int main(int argc, char **argv)
 
     signal(SIGINT, sigint_handler);
 
+    /* Run exploit probe at startup to check kernel vulnerability */
+    if (!quiet) {
+        printf("--- Exploit Probe (CVE-2021-3490) ---\n");
+        run_exploit_probe_battery(verbose);
+        printf("-------------------------------------\n\n");
+    }
+
     if (mutation_mode) {
         coverage_guided_fuzz_loop(num_iters, seed, complexity, verbose, quiet);
     } else {
