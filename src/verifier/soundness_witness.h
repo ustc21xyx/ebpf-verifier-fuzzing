@@ -36,6 +36,7 @@ enum vprobe_verdict {
     VP_CONSISTENT = 0,    /* runtime value within declared u32 bounds */
     VP_BOUNDS_MISMATCH,   /* runtime value outside declared u32 bounds */
     VP_INVERTED_BOUNDS,   /* u32_min > u32_max: empty range, any value mismatches */
+    VP_CROSS_SIGN_GAP,    /* runtime value in gap between signed/unsigned ranges */
     VP_LOAD_FAILED,       /* probe program rejected by verifier */
     VP_RUN_FAILED,        /* test_run failed */
     VP_ERROR,             /* construction error */
@@ -517,6 +518,18 @@ run_value_probe(const struct bpf_insn *orig_insns, int orig_len,
     } else if (res.runtime_u32_val < res.declared_u32_min ||
                res.runtime_u32_val > res.declared_u32_max) {
         res.verdict = VP_BOUNDS_MISMATCH;
+    } else if (cand->wf_flags & WF_CROSS_SIGN_U32) {
+        /* Cross-sign check: the verifier says s32 ⊆ [s32_min, s32_max]
+         * and u32 ⊆ [u32_min, u32_max], but these are inconsistent.
+         * If the runtime value falls in the "gap" (violates the signed
+         * range while being in the unsigned range), we confirm the
+         * inconsistency manifests at runtime. */
+        int32_t sval = (int32_t)res.runtime_u32_val;
+        if (sval < cand->s32_min || sval > cand->s32_max) {
+            res.verdict = VP_CROSS_SIGN_GAP;
+        } else {
+            res.verdict = VP_CONSISTENT;
+        }
     } else {
         res.verdict = VP_CONSISTENT;
     }
@@ -714,6 +727,15 @@ run_value_probe_64(const struct bpf_insn *orig_insns, int orig_len,
     } else if (runtime_val < res.declared_u64_min ||
                runtime_val > res.declared_u64_max) {
         res.verdict = VP_BOUNDS_MISMATCH;
+    } else if (cand->wf_flags & WF_CROSS_SIGN_U64) {
+        /* Cross-sign 64-bit: check if runtime value falls in the gap
+         * between signed and unsigned ranges. */
+        int64_t sval = (int64_t)runtime_val;
+        if (sval < cand->s64_min || sval > cand->s64_max) {
+            res.verdict = VP_CROSS_SIGN_GAP;
+        } else {
+            res.verdict = VP_CONSISTENT;
+        }
     } else {
         res.verdict = VP_CONSISTENT;
     }
