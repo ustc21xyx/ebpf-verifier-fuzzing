@@ -1,16 +1,18 @@
 # Build outputs
 /verifier_harness
+/verifier_harness_vm
 /tests/test_log_parser
 /tests/test_generators
 /tests/test_mutation
 /tests/test_soundness_witness
+*.o
 
 # Runtime artifacts
 /findings/
+
+# VM artifacts
 /configs/vm-*.log
 /configs/vm.pid
-
-# Local VM/rootfs artifacts
 /configs/rootfs.img
 /configs/rootfs.dir/
 /configs/rootfs.id_rsa
@@ -20,15 +22,13 @@
 # Large reference repos
 /ref/
 
+# PDF papers
+/papers/
+
 # Editor/IDE
 .vscode/
 *.swp
 *~
-*.o
 
 # Claude internal
 .claude/
-
-# PDF papers
-/papers/
-verifier_harness_vm
