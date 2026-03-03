@@ -49,6 +49,11 @@ struct witness_candidate {
     uint32_t u32_max;
     int32_t  s32_min;
     int32_t  s32_max;
+    /* 64-bit bounds (for WF_U64_ORDER / WF_S64_ORDER violations) */
+    uint64_t u64_min;
+    uint64_t u64_max;
+    int64_t  s64_min;
+    int64_t  s64_max;
 };
 
 struct witness_result {
@@ -71,12 +76,34 @@ struct vprobe_result {
     int probe_load_ok;
     int probe_run_err;
     uint32_t runtime_u32_val;   /* actual (uint32_t)retval from test_run */
-    /* Verifier's declared u32 bounds for R0 at EXIT, parsed from log */
+    uint64_t runtime_u64_val;   /* actual 64-bit value (from map, for 64-bit probe) */
+    /* Verifier's declared bounds for R0 at EXIT, parsed from log */
     uint32_t declared_u32_min;
     uint32_t declared_u32_max;
+    uint64_t declared_u64_min;
+    uint64_t declared_u64_max;
+    int      is_64bit;          /* 1 if this was a 64-bit probe */
 };
 
 /* ── Candidate selection from parsed verifier states ─────────────── */
+
+static inline void fill_candidate(struct witness_candidate *out,
+                                  const struct insn_state *ist,
+                                  int r, int wf,
+                                  const struct reg_state *rs)
+{
+    out->insn_idx = ist->insn_idx;
+    out->reg_num = r;
+    out->wf_flags = wf;
+    out->u32_min = rs->u32_min_value;
+    out->u32_max = rs->u32_max_value;
+    out->s32_min = rs->s32_min_value;
+    out->s32_max = rs->s32_max_value;
+    out->u64_min = rs->umin_value;
+    out->u64_max = rs->umax_value;
+    out->s64_min = rs->smin_value;
+    out->s64_max = rs->smax_value;
+}
 
 static inline int find_witness_candidate(const struct parsed_verifier_log *plog,
                                          struct witness_candidate *out)
@@ -84,9 +111,14 @@ static inline int find_witness_candidate(const struct parsed_verifier_log *plog,
     if (!plog || !out)
         return -1;
 
-    /* First pass: prefer unsigned 32-bit inversion (most direct for JMP32). */
-    for (int pass = 0; pass < 2; pass++) {
-        int wanted = (pass == 0) ? WF_U32_ORDER : WF_S32_ORDER;
+    /* Priority order: u32 inversion, s32, u64, s64.
+     * 32-bit first because they're most directly exploitable (CVE-2021-3490).
+     * 64-bit inversions are a different bug class worth detecting too. */
+    int search_order[] = { WF_U32_ORDER, WF_S32_ORDER,
+                           WF_U64_ORDER, WF_S64_ORDER };
+
+    for (int pass = 0; pass < 4; pass++) {
+        int wanted = search_order[pass];
 
         for (int i = 0; i < plog->num_insns; i++) {
             const struct insn_state *ist = &plog->insns[i];
@@ -102,13 +134,7 @@ static inline int find_witness_candidate(const struct parsed_verifier_log *plog,
                 if ((wf & wanted) == 0)
                     continue;
 
-                out->insn_idx = ist->insn_idx;
-                out->reg_num = r;
-                out->wf_flags = wf;
-                out->u32_min = rs->u32_min_value;
-                out->u32_max = rs->u32_max_value;
-                out->s32_min = rs->s32_min_value;
-                out->s32_max = rs->s32_max_value;
+                fill_candidate(out, ist, r, wf, rs);
                 return 0;
             }
         }
@@ -490,6 +516,203 @@ run_value_probe(const struct bpf_insn *orig_insns, int orig_len,
         res.verdict = VP_INVERTED_BOUNDS;
     } else if (res.runtime_u32_val < res.declared_u32_min ||
                res.runtime_u32_val > res.declared_u32_max) {
+        res.verdict = VP_BOUNDS_MISMATCH;
+    } else {
+        res.verdict = VP_CONSISTENT;
+    }
+
+    return res;
+}
+
+/* ── 64-bit value probe: store full value via map ────────────────── */
+
+/*
+ * Build a 64-bit value probe program:
+ *   prefix[0..insn_idx]     (includes the bug-triggering insn)
+ *   *(u32*)(r10 - 4) = 0    (key = 0)
+ *   r1 = vprobe_map_fd      (LD_MAP_FD)
+ *   r2 = r10 - 4            (key ptr)
+ *   *(u64*)(r10 - 16) = R_cand  (store 64-bit value on stack)
+ *   r3 = r10 - 16           (value ptr)
+ *   r4 = 0                  (flags)
+ *   call map_update_elem
+ *   r0 = 0
+ *   exit
+ *
+ * After test_run, read map[0] to get the full 64-bit runtime value.
+ * No conditional jumps → no precise tracking interference.
+ */
+static inline int build_value_probe_64(const struct bpf_insn *orig_insns,
+                                        int orig_len,
+                                        const struct witness_candidate *cand,
+                                        int vprobe_map_fd,
+                                        struct bpf_prog_builder *out)
+{
+    if (!orig_insns || !cand || !out || orig_len <= 0 || vprobe_map_fd < 0)
+        return -1;
+    if (cand->reg_num < 0 || cand->reg_num >= 10)
+        return -1;
+
+    int prefix_len = cand->insn_idx + 1;
+    if (prefix_len < 0)
+        prefix_len = 0;
+    if (prefix_len > orig_len)
+        prefix_len = orig_len;
+
+    prog_builder_init(out);
+
+    int exit_pos[256];
+    int num_exits = 0;
+
+    for (int i = 0; i < prefix_len; i++) {
+        struct bpf_insn insn = orig_insns[i];
+        uint8_t cls = insn.code & 0x07;
+        uint8_t op = insn.code & 0xf0;
+
+        if (insn.code == (BPF_JMP | BPF_EXIT) && num_exits < 256)
+            exit_pos[num_exits++] = out->len;
+
+        if ((cls == BPF_JMP || cls == BPF_JMP32) &&
+            op != BPF_CALL && op != BPF_EXIT) {
+            int target = i + 1 + insn.off;
+            if (target < 0 || target >= prefix_len)
+                insn.off = 0;
+        }
+
+        if (prog_builder_emit(out, insn) != 0)
+            return -1;
+    }
+
+    int tail_start = out->len;
+
+    /* *(u32*)(r10 - 4) = 0  → key = 0 */
+    if (prog_builder_emit(out, BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0)) != 0)
+        return -1;
+    /* *(u64*)(r10 - 16) = R_cand  → store full 64-bit value */
+    if (prog_builder_emit(out, BPF_STX_MEM(BPF_DW, BPF_REG_10, cand->reg_num, -16)) != 0)
+        return -1;
+    /* r1 = vprobe_map_fd */
+    if (prog_builder_emit_map_fd(out, BPF_REG_1, vprobe_map_fd) != 0)
+        return -1;
+    /* r2 = r10 - 4 (key ptr) */
+    if (prog_builder_emit(out, BPF_MOV64_REG(BPF_REG_2, BPF_REG_10)) != 0)
+        return -1;
+    if (prog_builder_emit(out, BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4)) != 0)
+        return -1;
+    /* r3 = r10 - 16 (value ptr) */
+    if (prog_builder_emit(out, BPF_MOV64_REG(BPF_REG_3, BPF_REG_10)) != 0)
+        return -1;
+    if (prog_builder_emit(out, BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -16)) != 0)
+        return -1;
+    /* r4 = 0 (BPF_ANY) */
+    if (prog_builder_emit(out, BPF_MOV64_IMM(BPF_REG_4, 0)) != 0)
+        return -1;
+    /* call map_update_elem */
+    if (prog_builder_emit(out, BPF_EMIT_CALL(BPF_FUNC_map_update_elem)) != 0)
+        return -1;
+    /* r0 = 0; exit */
+    if (prog_builder_emit(out, BPF_MOV64_IMM(BPF_REG_0, 0)) != 0)
+        return -1;
+    if (prog_builder_emit(out, BPF_EXIT_INSN()) != 0)
+        return -1;
+
+    /* Patch prefix EXITs to jump to tail */
+    for (int i = 0; i < num_exits; i++) {
+        int pos = exit_pos[i];
+        int off = tail_start - pos - 1;
+        if (off < INT16_MIN || off > INT16_MAX)
+            return -1;
+        out->insns[pos] = BPF_JMP_A((int16_t)off);
+    }
+
+    return 0;
+}
+
+/*
+ * Run 64-bit value probe for registers with inverted 64-bit bounds.
+ * Stores the full 64-bit value in a map, reads it back after test_run.
+ */
+static inline struct vprobe_result
+run_value_probe_64(const struct bpf_insn *orig_insns, int orig_len,
+                   const struct witness_candidate *cand)
+{
+    struct vprobe_result res;
+    memset(&res, 0, sizeof(res));
+    if (cand)
+        res.cand = *cand;
+    res.verdict = VP_ERROR;
+    res.is_64bit = 1;
+
+    if (!orig_insns || orig_len <= 0 || !cand)
+        return res;
+
+    res.declared_u64_min = cand->u64_min;
+    res.declared_u64_max = cand->u64_max;
+
+    /* Create a temporary map to store the 64-bit value */
+    int vprobe_map = bpf_map_create(BPF_MAP_TYPE_ARRAY,
+                                     sizeof(uint32_t), sizeof(uint64_t), 1);
+    if (vprobe_map < 0)
+        return res;
+
+    /* Initialize to sentinel value */
+    uint32_t key = 0;
+    uint64_t sentinel = 0xDEADBEEFDEADBEEFULL;
+    bpf_map_update_elem(vprobe_map, &key, &sentinel, 0);
+
+    struct bpf_prog_builder probe;
+    if (build_value_probe_64(orig_insns, orig_len, cand, vprobe_map, &probe) != 0) {
+        bpf_close_fd(vprobe_map);
+        return res;
+    }
+    res.probe_len = probe.len;
+
+    struct verifier_log vlog;
+    verifier_log_init(&vlog, 0);
+    struct prog_load_result load = bpf_prog_load(
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        probe.insns, probe.len,
+        "GPL", &vlog);
+
+    res.probe_load_ok = load.accepted ? 1 : 0;
+    if (!load.accepted) {
+        verifier_log_free(&vlog);
+        bpf_close_fd(vprobe_map);
+        res.verdict = VP_LOAD_FAILED;
+        return res;
+    }
+    verifier_log_free(&vlog);
+
+    /* Run the probe */
+    uint8_t dummy[64] = {0};
+    struct prog_test_run_result tr = bpf_prog_test_run(
+        load.fd, dummy, sizeof(dummy), NULL, NULL, 1);
+    bpf_close_fd(load.fd);
+
+    if (tr.err != 0) {
+        bpf_close_fd(vprobe_map);
+        res.probe_run_err = tr.err;
+        res.verdict = VP_RUN_FAILED;
+        return res;
+    }
+
+    /* Read the 64-bit value from the map */
+    uint64_t runtime_val = 0;
+    if (bpf_map_lookup_elem(vprobe_map, &key, &runtime_val) != 0) {
+        bpf_close_fd(vprobe_map);
+        res.verdict = VP_RUN_FAILED;
+        return res;
+    }
+    bpf_close_fd(vprobe_map);
+
+    res.runtime_u64_val = runtime_val;
+    res.runtime_u32_val = (uint32_t)runtime_val;
+
+    /* Check 64-bit bounds */
+    if (res.declared_u64_min > res.declared_u64_max) {
+        res.verdict = VP_INVERTED_BOUNDS;
+    } else if (runtime_val < res.declared_u64_min ||
+               runtime_val > res.declared_u64_max) {
         res.verdict = VP_BOUNDS_MISMATCH;
     } else {
         res.verdict = VP_CONSISTENT;

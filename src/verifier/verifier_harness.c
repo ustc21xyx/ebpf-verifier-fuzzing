@@ -532,6 +532,8 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
          * violated, cross-domain inconsistency). */
         struct witness_candidate w_cand;
         int have_w_cand = 0;
+        struct witness_candidate w_cand64;
+        int have_w_cand64 = 0;
 
         for (int j = 0; j < plog.num_insns; j++) {
             const struct insn_state *ist = &plog.insns[j];
@@ -546,14 +548,13 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
                     stats.wf_violations++;
                     if (!have_w_cand &&
                         (wf & (WF_U32_ORDER | WF_S32_ORDER))) {
-                        w_cand.insn_idx = ist->insn_idx;
-                        w_cand.reg_num = r;
-                        w_cand.wf_flags = wf;
-                        w_cand.u32_min = ist->regs[r].u32_min_value;
-                        w_cand.u32_max = ist->regs[r].u32_max_value;
-                        w_cand.s32_min = ist->regs[r].s32_min_value;
-                        w_cand.s32_max = ist->regs[r].s32_max_value;
+                        fill_candidate(&w_cand, ist, r, wf, &ist->regs[r]);
                         have_w_cand = 1;
+                    }
+                    if (!have_w_cand64 &&
+                        (wf & (WF_U64_ORDER | WF_S64_ORDER))) {
+                        fill_candidate(&w_cand64, ist, r, wf, &ist->regs[r]);
+                        have_w_cand64 = 1;
                     }
                     if (!quiet) {
                         printf("\n!!! WF VIOLATION seed=%lu insn=%d R%d flags=0x%x !!!\n",
@@ -736,6 +737,88 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
                     fprintf(f, "Declared u32 range: [%u, %u]\n",
                             vp.declared_u32_min, vp.declared_u32_max);
                     fprintf(f, "Probe length: %d insns\n", vp.probe_len);
+                    fprintf(f, "\nOriginal program (%d insns):\n", gen.prog.len);
+                    for (int k = 0; k < gen.prog.len; k++) {
+                        const struct bpf_insn *in = &gen.prog.insns[k];
+                        fprintf(f, "  [%3d] code=0x%02x dst=%d src=%d off=%d imm=%d\n",
+                                k, in->code, in->dst_reg, in->src_reg, in->off, in->imm);
+                    }
+                    fprintf(f, "\nVerifier log:\n%s\n", vlog.buf ? vlog.buf : "(none)");
+                    fclose(f);
+                }
+            }
+        }
+
+        /* Run 64-bit value probe when we see 64-bit range inversion */
+        if (have_w_cand64) {
+            stats.vprobe_attempts++;
+            struct vprobe_result vp64 = run_value_probe_64(
+                gen.prog.insns, gen.prog.len, &w_cand64);
+
+            switch (vp64.verdict) {
+            case VP_INVERTED_BOUNDS:
+                stats.vprobe_inverted++;
+                if (!quiet) {
+                    printf("  [VP64] INVERTED BOUNDS seed=%lu insn=%d R%d "
+                           "actual=0x%" PRIx64 " decl=[%" PRIu64 ",%" PRIu64 "]\n",
+                           (unsigned long)seed, w_cand64.insn_idx, w_cand64.reg_num,
+                           vp64.runtime_u64_val, vp64.declared_u64_min,
+                           vp64.declared_u64_max);
+                }
+                break;
+            case VP_BOUNDS_MISMATCH:
+                stats.vprobe_mismatch++;
+                printf("\n!!! VP64 BOUNDS MISMATCH seed=%lu insn=%d R%d !!!\n",
+                       (unsigned long)seed, w_cand64.insn_idx, w_cand64.reg_num);
+                printf("    Actual: 0x%" PRIx64 "\n", vp64.runtime_u64_val);
+                printf("    Declared u64: [%" PRIu64 ", %" PRIu64 "]\n",
+                       vp64.declared_u64_min, vp64.declared_u64_max);
+                break;
+            case VP_CONSISTENT:
+                stats.vprobe_consistent++;
+                if (verbose) {
+                    printf("  [VP64] consistent seed=%lu insn=%d R%d "
+                           "actual=0x%" PRIx64 " decl=[%" PRIu64 ",%" PRIu64 "]\n",
+                           (unsigned long)seed, w_cand64.insn_idx, w_cand64.reg_num,
+                           vp64.runtime_u64_val, vp64.declared_u64_min,
+                           vp64.declared_u64_max);
+                }
+                break;
+            case VP_LOAD_FAILED:
+                stats.vprobe_load_failed++;
+                if (verbose)
+                    printf("  [VP64] load failed seed=%lu\n", (unsigned long)seed);
+                break;
+            case VP_RUN_FAILED:
+                stats.vprobe_run_failed++;
+                if (verbose)
+                    printf("  [VP64] run failed seed=%lu\n", (unsigned long)seed);
+                break;
+            case VP_ERROR:
+                stats.vprobe_errors++;
+                break;
+            }
+
+            /* Save detailed results */
+            if (vp64.verdict == VP_INVERTED_BOUNDS || vp64.verdict == VP_BOUNDS_MISMATCH) {
+                const char *tag = (vp64.verdict == VP_INVERTED_BOUNDS) ?
+                                  "vprobe64_inverted" : "vprobe64_mismatch";
+                char fname[256];
+                snprintf(fname, sizeof(fname), "findings/%s_%lu_insn%d_R%d.log",
+                         tag, (unsigned long)seed, w_cand64.insn_idx, w_cand64.reg_num);
+                FILE *f = fopen(fname, "w");
+                if (f) {
+                    fprintf(f, "64-BIT VALUE PROBE RESULT: %s\n",
+                            vp64.verdict == VP_INVERTED_BOUNDS ?
+                            "INVERTED BOUNDS" : "BOUNDS MISMATCH");
+                    fprintf(f, "Seed: %lu\n", (unsigned long)seed);
+                    fprintf(f, "Candidate: insn=%d R%d wf=0x%x\n",
+                            w_cand64.insn_idx, w_cand64.reg_num, w_cand64.wf_flags);
+                    fprintf(f, "Runtime u64 value: 0x%" PRIx64 " (%" PRIu64 ")\n",
+                            vp64.runtime_u64_val, vp64.runtime_u64_val);
+                    fprintf(f, "Declared u64 range: [%" PRIu64 ", %" PRIu64 "]\n",
+                            vp64.declared_u64_min, vp64.declared_u64_max);
+                    fprintf(f, "Probe length: %d insns\n", vp64.probe_len);
                     fprintf(f, "\nOriginal program (%d insns):\n", gen.prog.len);
                     for (int k = 0; k < gen.prog.len; k++) {
                         const struct bpf_insn *in = &gen.prog.insns[k];
