@@ -37,21 +37,23 @@ enum mutation_type {
     MUT_ALU32_CHAIN,     /* insert ALU32 bitwise chain (targets CVE-2021-3490 pattern) */
     MUT_BRANCH_REFINE,   /* insert conditional branch for bounds refinement */
     MUT_CONVERGE_PATHS,  /* insert diamond if-else-merge for state pruning */
+    MUT_REFINE_CHAIN,    /* insert 2-4 cascading conditional branches for accumulated refinement */
     NUM_MUTATION_TYPES
 };
 
 /* Cumulative weights for mutation selection (total=110) */
 static const int mutation_weights[NUM_MUTATION_TYPES] = {
-    20,  /* INSERT */
-    4,   /* DELETE (reduced: CONVERGE adds length, DELETE removes) */
-    22,  /* REPLACE */
+    18,  /* INSERT (was 20) */
+    4,   /* DELETE */
+    20,  /* REPLACE (was 22) */
     10,  /* SPLICE */
-    14,  /* IMM_FLIP */
+    12,  /* IMM_FLIP (was 14) */
     10,  /* IMM_BOUNDARY */
     10,  /* SWAP */
     6,   /* ALU32_CHAIN — insert mixed ALU chain */
     6,   /* BRANCH_REFINE — insert conditional branch */
     8,   /* CONVERGE_PATHS — diamond if-else-merge */
+    6,   /* REFINE_CHAIN — cascading conditional branches */
 };
 #define MUTATION_TOTAL_WEIGHT 110
 
@@ -462,8 +464,19 @@ static inline void mutate_converge_paths(struct mutation_buf *mb,
 
     int pos = mb->header_len + rng_range(rng, bl + 1);
 
-    /* Target register: both paths modify this (R6-R8) */
-    int target_reg = 6 + rng_range(rng, 3);
+    /* Target register(s): both paths modify a register (R6-R8).
+     * 30% of the time, use different registers per path to stress
+     * regsafe() on multiple register dimensions at merge point. */
+    int target_reg_a = 6 + rng_range(rng, 3);
+    int target_reg_b;
+    if (rng_range(rng, 10) < 3) {
+        /* Multi-register mode: different reg per path */
+        target_reg_b = 6 + rng_range(rng, 3);
+        if (target_reg_b == target_reg_a)
+            target_reg_b = 6 + (target_reg_a - 6 + 1) % 3;
+    } else {
+        target_reg_b = target_reg_a;  /* Same register (original behavior) */
+    }
     /* Condition register: used in the branch (any live reg) */
     int cond_reg = (int[]){0, 2, 3, 4, 5, 6, 7, 8}[rng_range(rng, 8)];
 
@@ -484,7 +497,7 @@ static inline void mutate_converge_paths(struct mutation_buf *mb,
         mb->insns[idx] = BPF_JMP_IMM(op, cond_reg, imm, (int16_t)jmp_offset);
     idx++;
 
-    /* 2. PATH_B: fall-through path — ALU ops on target_reg */
+    /* 2. PATH_B: fall-through path — ALU ops on target_reg_b */
     for (int i = 0; i < path_b_len; i++) {
         int alu_op = mut_alu_ops[rng_range(rng, NUM_MUT_ALU_OPS)];
         int32_t alu_imm = rng_interesting_imm(rng);
@@ -493,9 +506,9 @@ static inline void mutate_converge_paths(struct mutation_buf *mb,
         else if (alu_op == BPF_DIV || alu_op == BPF_MOD)
             alu_imm = (int32_t)(rng_range(rng, 255) + 1);
         if (rng_range(rng, 2))
-            mb->insns[idx] = BPF_ALU32_IMM(alu_op, target_reg, alu_imm);
+            mb->insns[idx] = BPF_ALU32_IMM(alu_op, target_reg_b, alu_imm);
         else
-            mb->insns[idx] = BPF_ALU64_IMM(alu_op, target_reg, alu_imm);
+            mb->insns[idx] = BPF_ALU64_IMM(alu_op, target_reg_b, alu_imm);
         idx++;
     }
 
@@ -503,7 +516,7 @@ static inline void mutate_converge_paths(struct mutation_buf *mb,
     mb->insns[idx] = BPF_JMP_A(path_a_len);
     idx++;
 
-    /* 4. PATH_A: taken path — different ALU ops on same target_reg */
+    /* 4. PATH_A: taken path — ALU ops on target_reg_a */
     for (int i = 0; i < path_a_len; i++) {
         int alu_op = mut_alu_ops[rng_range(rng, NUM_MUT_ALU_OPS)];
         int32_t alu_imm = rng_interesting_imm(rng);
@@ -512,14 +525,72 @@ static inline void mutate_converge_paths(struct mutation_buf *mb,
         else if (alu_op == BPF_DIV || alu_op == BPF_MOD)
             alu_imm = (int32_t)(rng_range(rng, 255) + 1);
         if (rng_range(rng, 2))
-            mb->insns[idx] = BPF_ALU32_IMM(alu_op, target_reg, alu_imm);
+            mb->insns[idx] = BPF_ALU32_IMM(alu_op, target_reg_a, alu_imm);
         else
-            mb->insns[idx] = BPF_ALU64_IMM(alu_op, target_reg, alu_imm);
+            mb->insns[idx] = BPF_ALU64_IMM(alu_op, target_reg_a, alu_imm);
         idx++;
     }
 
     mb->len += total_insert;
     mb->body_end += total_insert;
+}
+
+/*
+ * REFINE_CHAIN: insert 2-4 consecutive conditional branches on the same
+ * register. All taken paths jump to the end of the chain, creating
+ * N+1 converging paths with progressively tighter bounds on the
+ * fall-through path. Stresses regs_refine_cond_op() accumulation
+ * and multi-path state pruning.
+ *
+ * Layout:  [cond1 R→end] [cond2 R→end] ... [condN R→end] [MERGE]
+ * Fall-through of all N conditions → MERGE with maximally refined bounds.
+ * Each taken path i → MERGE with only conditions 1..i-1 applied.
+ */
+static inline void mutate_refine_chain(struct mutation_buf *mb,
+                                        struct rng_state *rng)
+{
+    int bl = body_len(mb);
+    int chain_len = 2 + rng_range(rng, 3);  /* 2-4 conditional branches */
+
+    if (bl <= 0 || mb->len + chain_len > CORPUS_MAX_INSNS) return;
+
+    int pos = mb->header_len + rng_range(rng, bl + 1);
+
+    /* All branches test the same register */
+    int reg = (int[]){0, 2, 3, 4, 5, 6, 7, 8}[rng_range(rng, 8)];
+
+    /* Shift everything after pos right */
+    memmove(&mb->insns[pos + chain_len], &mb->insns[pos],
+            (mb->len - pos) * sizeof(struct bpf_insn));
+
+    /* Mixed comparison ops for maximum refinement diversity */
+    static const int refine_ops[] = {
+        BPF_JGT, BPF_JGE, BPF_JLT, BPF_JLE,      /* unsigned */
+        BPF_JSGT, BPF_JSGE, BPF_JSLT, BPF_JSLE,    /* signed */
+        BPF_JEQ, BPF_JNE, BPF_JSET                  /* equality/bitset */
+    };
+    #define NUM_REFINE_OPS 11
+
+    for (int i = 0; i < chain_len; i++) {
+        int op = refine_ops[rng_range(rng, NUM_REFINE_OPS)];
+        int32_t imm = rng_interesting_imm(rng);
+
+        /* All taken paths jump to the first instruction after the chain.
+         * Offset = chain_len - 1 - i (number of remaining jumps to skip).
+         * The last jump gets off=0, which repatch_jumps will fix to a
+         * random forward offset — creating additional path diversity. */
+        int16_t off = (int16_t)(chain_len - 1 - i);
+
+        /* Mix JMP32 (2/3) and JMP64 (1/3) for cross-width stress */
+        if (rng_range(rng, 3) < 2)
+            mb->insns[pos + i] = BPF_JMP32_IMM(op, reg, imm, off);
+        else
+            mb->insns[pos + i] = BPF_JMP_IMM(op, reg, imm, off);
+    }
+
+    mb->len += chain_len;
+    mb->body_end += chain_len;
+    #undef NUM_REFINE_OPS
 }
 
 /*
@@ -546,6 +617,7 @@ static inline void apply_mutation(struct mutation_buf *mb,
     case MUT_ALU32_CHAIN:    mutate_alu32_chain(mb, rng); break;
     case MUT_BRANCH_REFINE:  mutate_branch_refine(mb, rng); break;
     case MUT_CONVERGE_PATHS: mutate_converge_paths(mb, rng); break;
+    case MUT_REFINE_CHAIN:   mutate_refine_chain(mb, rng); break;
     default: break;
     }
 }

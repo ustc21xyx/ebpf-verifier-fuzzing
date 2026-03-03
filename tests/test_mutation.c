@@ -563,6 +563,129 @@ static void test_converge_paths(void)
     PASS();
 }
 
+/* ── Test: REFINE_CHAIN inserts cascading conditional branches ───── */
+
+static void test_refine_chain(void)
+{
+    TEST("REFINE_CHAIN inserts 2-4 cascading branches");
+    struct mutation_buf mb;
+    build_test_program(&mb, 8);
+    int orig_len = mb.len;
+
+    struct rng_state rng;
+    rng_init(&rng, 42);
+    mutate_refine_chain(&mb, &rng);
+
+    int added = mb.len - orig_len;
+    CHECK(added >= 2 && added <= 4,
+          "should insert 2-4 conditional branches");
+
+    /* Find consecutive conditional jumps in the body */
+    int max_consec = 0, cur_consec = 0;
+    for (int i = mb.header_len; i < mb.body_end; i++) {
+        uint8_t cls = mb.insns[i].code & 0x07;
+        uint8_t op = mb.insns[i].code & 0xf0;
+        if ((cls == BPF_JMP || cls == BPF_JMP32) &&
+            op != BPF_JA && op != BPF_CALL && op != BPF_EXIT) {
+            cur_consec++;
+            if (cur_consec > max_consec)
+                max_consec = cur_consec;
+        } else {
+            cur_consec = 0;
+        }
+    }
+    CHECK(max_consec >= 2, "should have at least 2 consecutive conditional branches");
+
+    /* Verify the first branch in the chain has the largest offset
+     * (all taken paths converge at chain end) */
+    int chain_start = -1;
+    for (int i = mb.header_len; i < mb.body_end; i++) {
+        uint8_t cls = mb.insns[i].code & 0x07;
+        uint8_t op = mb.insns[i].code & 0xf0;
+        if ((cls == BPF_JMP || cls == BPF_JMP32) &&
+            op != BPF_JA && op != BPF_CALL && op != BPF_EXIT) {
+            chain_start = i;
+            break;
+        }
+    }
+    if (chain_start >= 0 && added >= 2) {
+        /* First jump should have offset >= 1 (skip at least the 2nd jump) */
+        CHECK(mb.insns[chain_start].off >= 1,
+              "first chain branch should skip remaining chain");
+    }
+
+    PASS();
+}
+
+/* ── Test: CONVERGE_PATHS multi-register mode ────────────────────── */
+
+static void test_converge_multi_reg(void)
+{
+    TEST("CONVERGE_PATHS multi-register mode works");
+
+    /* Run many times to hit the 30% multi-reg path */
+    int multi_reg_count = 0;
+    int total = 0;
+
+    for (int seed = 0; seed < 200; seed++) {
+        struct mutation_buf mb;
+        build_test_program(&mb, 8);
+
+        struct rng_state rng;
+        rng_init(&rng, (uint64_t)(seed + 1000));
+        mutate_converge_paths(&mb, &rng);
+
+        if (mb.len <= 8 + 2 + 4)  /* didn't insert (shouldn't happen) */
+            continue;
+        total++;
+
+        /* Find JA instruction — PATH_B is before JA, PATH_A is after */
+        int ja_pos = -1;
+        for (int i = mb.header_len; i < mb.body_end; i++) {
+            uint8_t cls = mb.insns[i].code & 0x07;
+            uint8_t op = mb.insns[i].code & 0xf0;
+            if (cls == BPF_JMP && op == BPF_JA) {
+                ja_pos = i;
+                break;
+            }
+        }
+        if (ja_pos < 0) continue;
+
+        /* PATH_B = insns between cond branch and JA
+         * PATH_A = insns after JA
+         * Check if they use different dst registers */
+        int path_b_reg = -1, path_a_reg = -1;
+        if (ja_pos - 1 >= mb.header_len) {
+            /* First PATH_B insn is one before JA (or earlier) */
+            /* Look at the insn just after the cond branch */
+            int cond_pos = -1;
+            for (int i = mb.header_len; i < ja_pos; i++) {
+                uint8_t cls = mb.insns[i].code & 0x07;
+                uint8_t op = mb.insns[i].code & 0xf0;
+                if ((cls == BPF_JMP || cls == BPF_JMP32) &&
+                    op != BPF_JA && op != BPF_CALL && op != BPF_EXIT) {
+                    cond_pos = i;
+                    break;
+                }
+            }
+            if (cond_pos >= 0 && cond_pos + 1 < ja_pos)
+                path_b_reg = mb.insns[cond_pos + 1].dst_reg;
+        }
+        if (ja_pos + 1 < mb.body_end)
+            path_a_reg = mb.insns[ja_pos + 1].dst_reg;
+
+        if (path_b_reg >= 0 && path_a_reg >= 0 && path_b_reg != path_a_reg)
+            multi_reg_count++;
+    }
+
+    /* Should hit multi-reg roughly 30% of the time (expect 20-80 out of ~200) */
+    CHECK(total > 0, "at least some CONVERGE_PATHS should succeed");
+    CHECK(multi_reg_count > 0, "multi-register mode should trigger at least once");
+    CHECK(multi_reg_count < total, "should not ALWAYS be multi-register");
+
+    PASS();
+}
+
 /* ── Test: repatch_jumps handles BPF_JA ──────────────────────────── */
 
 static void test_repatch_ja(void)
@@ -603,6 +726,8 @@ int main(void)
     test_alu32_chain();
     test_branch_refine();
     test_converge_paths();
+    test_refine_chain();
+    test_converge_multi_reg();
 
     printf("\n[Repair]\n");
     test_repair_div_by_zero();
