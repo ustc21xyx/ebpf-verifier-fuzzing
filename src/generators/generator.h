@@ -20,6 +20,7 @@ struct gen_config {
     uint64_t seed;           /* RNG seed (0 = random) */
     int      max_insns;      /* max instructions to generate (default 64) */
     int      oracle_map_fd;  /* fd of the oracle map for value snapshots */
+    int      fuzz_map_fd;    /* fd of ARRAY map for PTR_TO_MAP_VALUE fuzzing (-1 = disabled) */
     int      complexity;     /* 1=simple, 2=medium, 3=complex */
 };
 
@@ -28,6 +29,7 @@ static inline void gen_config_default(struct gen_config *cfg)
     cfg->seed = 0;
     cfg->max_insns = 64;
     cfg->oracle_map_fd = -1;
+    cfg->fuzz_map_fd = -1;
     cfg->complexity = 2;
 }
 

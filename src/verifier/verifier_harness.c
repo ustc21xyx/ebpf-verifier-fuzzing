@@ -15,7 +15,7 @@
  * Options:
  *   -n <count>    Number of iterations (default: 10000)
  *   -s <seed>     Starting RNG seed (default: random)
- *   -t <template> Generator template: alu32, boundary, all (default: all)
+ *   -t <template> Generator template: alu32, boundary, micro, random, all (default: all)
  *   -v            Verbose: print every accepted program's log
  *   -c <1|2|3>    Complexity: 1=short, 2=medium(default), 3=long
  *   -q            Quiet: only print violations
@@ -42,7 +42,8 @@
 /* ── Forward declaration for mutation engine ─────────────────────── */
 
 void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
-                                int complexity, int verbose, int quiet);
+                                int complexity, int verbose, int quiet,
+                                const char *template_name);
 
 /* ── Global state ────────────────────────────────────────────────── */
 
@@ -975,6 +976,7 @@ static void usage(const char *prog)
         "  -n <count>    Number of iterations (default: 10000)\n"
         "  -s <seed>     Starting RNG seed (default: time-based)\n"
         "  -t <template> Generator: alu32, boundary, micro, random, all (default: all)\n"
+        "                Works with both normal and mutation (-m) modes\n"
         "  -c <1|2|3>    Complexity: 1=short, 2=medium (default), 3=long programs\n"
         "  -m            Mutation mode: coverage-guided mutation fuzzing\n"
         "  -j            Enable JIT differential testing (harden=0 vs harden=2)\n"
@@ -1025,7 +1027,8 @@ int main(int argc, char **argv)
     }
 
     if (mutation_mode) {
-        coverage_guided_fuzz_loop(num_iters, seed, complexity, verbose, quiet);
+        coverage_guided_fuzz_loop(num_iters, seed, complexity, verbose, quiet,
+                                  template_name);
     } else {
         fuzz_loop(num_iters, seed, template_name, complexity, verbose, quiet);
     }

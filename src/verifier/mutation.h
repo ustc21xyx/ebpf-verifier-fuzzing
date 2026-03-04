@@ -41,21 +41,21 @@ enum mutation_type {
     NUM_MUTATION_TYPES
 };
 
-/* Cumulative weights for mutation selection (total=110) */
+/* Weights: INSERT + REPLACE only (Buzzer-style, proven most effective) */
 static const int mutation_weights[NUM_MUTATION_TYPES] = {
-    18,  /* INSERT (was 20) */
-    4,   /* DELETE */
-    20,  /* REPLACE (was 22) */
-    10,  /* SPLICE */
-    12,  /* IMM_FLIP (was 14) */
-    10,  /* IMM_BOUNDARY */
-    10,  /* SWAP */
-    6,   /* ALU32_CHAIN — insert mixed ALU chain */
-    6,   /* BRANCH_REFINE — insert conditional branch */
-    8,   /* CONVERGE_PATHS — diamond if-else-merge */
-    6,   /* REFINE_CHAIN — cascading conditional branches */
+    50,  /* INSERT */
+    0,   /* DELETE */
+    50,  /* REPLACE */
+    0,   /* SPLICE */
+    0,   /* IMM_FLIP */
+    0,   /* IMM_BOUNDARY */
+    0,   /* SWAP */
+    0,   /* ALU32_CHAIN */
+    0,   /* BRANCH_REFINE */
+    0,   /* CONVERGE_PATHS */
+    0,   /* REFINE_CHAIN */
 };
-#define MUTATION_TOTAL_WEIGHT 110
+#define MUTATION_TOTAL_WEIGHT 100
 
 static inline enum mutation_type pick_mutation(struct rng_state *rng)
 {
@@ -147,17 +147,30 @@ static inline struct bpf_insn random_body_insn(struct rng_state *rng)
         else
             return BPF_MOV64_IMM(dst, imm);
 
-    } else if (category < 90) {
-        /* STX to stack (10%) */
+    } else if (category < 87) {
+        /* STX to stack (7%) */
         int src = (int[]){0, 2, 3, 4, 5, 6, 7, 8}[rng_range(rng, 8)];
         int16_t off = (int16_t)(-24 + -(int)(rng_range(rng, 8)) * 8);
         return BPF_STX_MEM(BPF_DW, BPF_REG_FP, src, off);
 
-    } else {
-        /* LDX from stack (10%) */
+    } else if (category < 94) {
+        /* LDX from stack (7%) */
         int dst = 6 + rng_range(rng, 3);
         int16_t off = (int16_t)(-24 + -(int)(rng_range(rng, 8)) * 8);
         return BPF_LDX_MEM(BPF_DW, dst, BPF_REG_FP, off);
+
+    } else if (category < 97) {
+        /* CTX load from __sk_buff (3%) — exercises check_ctx_access() */
+        int dst = 6 + rng_range(rng, 3);
+        static const int ctx_offsets[] = {0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68};
+        int16_t off = (int16_t)ctx_offsets[rng_range(rng, 18)];
+        return BPF_LDX_MEM(BPF_W, dst, BPF_REG_1, off);
+
+    } else {
+        /* Atomic XADD on stack (3%) — exercises check_atomic() */
+        int src = (int[]){0, 2, 3, 4, 5, 6, 7, 8}[rng_range(rng, 8)];
+        int16_t off = (int16_t)(-24 + -(int)(rng_range(rng, 8)) * 8);
+        return BPF_ATOMIC_OP(BPF_DW, BPF_ADD, BPF_REG_FP, src, off);
     }
 }
 
@@ -166,12 +179,34 @@ static inline struct bpf_insn random_body_insn(struct rng_state *rng)
 /*
  * Working buffer for mutations. Holds the program being mutated.
  */
+/* Map value constants (must match gen_random_body.c) */
+#define MUT_MAP_VALUE_SIZE  64
+#define MUT_MAP_VALUE_SLOTS (MUT_MAP_VALUE_SIZE / 8)
+#define MUT_MAP_PTR_REG     BPF_REG_7
+
 struct mutation_buf {
     struct bpf_insn insns[CORPUS_MAX_INSNS + 16]; /* extra room for INSERT */
     int len;
     int header_len;
     int body_end;
+    int has_map_ptr;    /* header contains map_lookup_elem → R7 = PTR_TO_MAP_VALUE */
 };
+
+/*
+ * Detect whether the program header contains a map_lookup_elem call
+ * (indicating R7 = PTR_TO_MAP_VALUE in the body).
+ * Scans the header for CALL(map_lookup_elem) instruction.
+ */
+static inline int detect_has_map_ptr(const struct bpf_insn *insns,
+                                      int header_len, int len)
+{
+    for (int i = 0; i < header_len && i < len; i++) {
+        if (insns[i].code == (BPF_JMP | BPF_CALL) &&
+            insns[i].imm == BPF_FUNC_map_lookup_elem)
+            return 1;
+    }
+    return 0;
+}
 
 static inline void mutation_buf_from_corpus(struct mutation_buf *mb,
                                              const struct corpus_entry *e)
@@ -180,6 +215,7 @@ static inline void mutation_buf_from_corpus(struct mutation_buf *mb,
     mb->len = e->len;
     mb->header_len = e->header_len;
     mb->body_end = e->body_end;
+    mb->has_map_ptr = detect_has_map_ptr(e->insns, e->header_len, e->len);
 }
 
 /* Body length helpers */
@@ -622,6 +658,36 @@ static inline void apply_mutation(struct mutation_buf *mb,
     }
 }
 
+/* ── Repair helpers ──────────────────────────────────────────────── */
+
+/* Byte count for a BPF memory size code */
+static inline int mut_mem_size_bytes(int code)
+{
+    switch (code & 0x18) {
+    case BPF_B: return 1;
+    case BPF_H: return 2;
+    case BPF_W: return 4;
+    default:    return 8;
+    }
+}
+
+/* Max valid __sk_buff field offset for SOCKET_FILTER CTX access */
+#define MUT_CTX_MAX_OFFSET 68
+
+/* Check if an atomic operation code is valid */
+static inline int is_valid_atomic_op(int imm)
+{
+    switch (imm) {
+    case BPF_ADD: case BPF_AND: case BPF_OR: case BPF_XOR:
+    case BPF_ADD | BPF_FETCH: case BPF_AND | BPF_FETCH:
+    case BPF_OR  | BPF_FETCH: case BPF_XOR | BPF_FETCH:
+    case BPF_XCHG: case BPF_CMPXCHG:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* ── Repair: fix common rejection causes ─────────────────────────── */
 
 /*
@@ -635,6 +701,7 @@ static inline void repair_program(struct mutation_buf *mb)
     int live[10] = {0};
     int live_list[10];
     int num_live = 0;
+    int has_map = mb->has_map_ptr;
 
     for (int i = 0; i < mb->header_len && i < mb->len; i++) {
         struct bpf_insn *insn = &mb->insns[i];
@@ -650,6 +717,12 @@ static inline void repair_program(struct mutation_buf *mb)
                 live_list[num_live++] = dst;
             }
         }
+    }
+
+    /* R7 is always live in map mode (holds PTR_TO_MAP_VALUE) */
+    if (has_map && !live[MUT_MAP_PTR_REG]) {
+        live[MUT_MAP_PTR_REG] = 1;
+        live_list[num_live++] = MUT_MAP_PTR_REG;
     }
 
     /* If no live registers found, assume R6 is live (header always inits it) */
@@ -685,10 +758,33 @@ static inline void repair_program(struct mutation_buf *mb)
             }
         }
 
-        /* Fix LDX source (must be FP for stack access or a live ptr) */
+        /* Fix LDX source */
         if (cls == BPF_LDX) {
-            /* If src is not FP and not live, change to FP with valid offset */
-            if (insn->src_reg != BPF_REG_FP) {
+            if (insn->src_reg == BPF_REG_1) {
+                /* CTX access (__sk_buff): force BPF_W, fix to valid field offset */
+                insn->code = BPF_LDX | BPF_MEM | BPF_W;
+                int16_t off = insn->off;
+                if (off < 0) off = 0;
+                if (off > MUT_CTX_MAX_OFFSET) off = MUT_CTX_MAX_OFFSET;
+                off = (int16_t)((off / 4) * 4);  /* 4-byte align */
+                insn->off = off;
+                if (has_map && insn->dst_reg == MUT_MAP_PTR_REG)
+                    insn->dst_reg = BPF_REG_6;
+            } else if (has_map && insn->src_reg == MUT_MAP_PTR_REG) {
+                /* Map value access: size-aware offset clamping */
+                int bytes = mut_mem_size_bytes(insn->code);
+                int16_t off = insn->off;
+                if (off < 0) off = 0;
+                int max_off = MUT_MAP_VALUE_SIZE - bytes;
+                if (max_off < 0) max_off = 0;
+                if (off > max_off) off = (int16_t)max_off;
+                if (bytes > 1) off = (int16_t)(off - (off % bytes));
+                insn->off = off;
+                /* Don't overwrite R7 with LDX result */
+                if (insn->dst_reg == MUT_MAP_PTR_REG)
+                    insn->dst_reg = BPF_REG_6;
+            } else if (insn->src_reg != BPF_REG_FP) {
+                /* If src is not FP and not live, change to FP with valid offset */
                 int src = insn->src_reg;
                 if (src >= 0 && src < 10 && !live[src]) {
                     insn->src_reg = BPF_REG_FP;
@@ -697,11 +793,81 @@ static inline void repair_program(struct mutation_buf *mb)
             }
         }
 
-        /* Fix STX: src must be live */
+        /* Fix STX (regular and atomic) */
         if (cls == BPF_STX) {
-            int src = insn->src_reg;
-            if (src >= 0 && src < 10 && !live[src] && src != BPF_REG_FP) {
-                insn->src_reg = live_list[0];
+            int is_atomic = ((insn->code & 0xe0) == BPF_ATOMIC);
+
+            if (is_atomic) {
+                /* ── Atomic instruction repair ── */
+                /* Validate atomic operation code */
+                if (!is_valid_atomic_op(insn->imm))
+                    insn->imm = BPF_ADD;
+                /* CMPXCHG reads R0: if R0 not live, downgrade to XADD */
+                if (insn->imm == BPF_CMPXCHG && !live[0])
+                    insn->imm = BPF_ADD;
+                /* Fix src_reg liveness */
+                int asrc = insn->src_reg;
+                if (asrc >= 0 && asrc < 10 && !live[asrc] && asrc != BPF_REG_FP)
+                    insn->src_reg = live_list[0];
+                /* Protect R7 from FETCH write-back */
+                if (has_map && (insn->imm & BPF_FETCH) &&
+                    insn->src_reg == MUT_MAP_PTR_REG)
+                    insn->src_reg = (num_live > 1) ? live_list[1] : BPF_REG_6;
+                /* Fix destination and offset */
+                if (has_map && insn->dst_reg == MUT_MAP_PTR_REG) {
+                    /* Atomic on map value: size-aware offset */
+                    int bytes = mut_mem_size_bytes(insn->code);
+                    int16_t off = insn->off;
+                    if (off < 0) off = 0;
+                    int max_off = MUT_MAP_VALUE_SIZE - bytes;
+                    if (max_off < 0) max_off = 0;
+                    if (off > max_off) off = (int16_t)max_off;
+                    if (bytes > 1) off = (int16_t)(off - (off % bytes));
+                    insn->off = off;
+                } else {
+                    /* Atomic on stack: force DW, fix offset */
+                    insn->dst_reg = BPF_REG_FP;
+                    insn->code = BPF_STX | BPF_DW | BPF_ATOMIC;
+                    int16_t off = insn->off;
+                    if (off > -8) off = -8;
+                    if (off < -504) off = -504;
+                    off = (int16_t)(off & ~7);
+                    if (off > -8) off = -8;
+                    insn->off = off;
+                }
+                /* FETCH/XCHG/CMPXCHG write to src_reg or R0 — update liveness */
+                if (insn->imm & BPF_FETCH) {
+                    int sr = insn->src_reg;
+                    if (sr >= 0 && sr < 10 && !live[sr]) {
+                        live[sr] = 1;
+                        if (num_live < 10) live_list[num_live++] = sr;
+                    }
+                }
+            } else {
+                /* ── Regular STX repair ── */
+                int src = insn->src_reg;
+                if (src >= 0 && src < 10 && !live[src] && src != BPF_REG_FP)
+                    insn->src_reg = live_list[0];
+                /* Map value store: size-aware offset clamping */
+                if (has_map && insn->dst_reg == MUT_MAP_PTR_REG) {
+                    int bytes = mut_mem_size_bytes(insn->code);
+                    int16_t off = insn->off;
+                    if (off < 0) off = 0;
+                    int max_off = MUT_MAP_VALUE_SIZE - bytes;
+                    if (max_off < 0) max_off = 0;
+                    if (off > max_off) off = (int16_t)max_off;
+                    if (bytes > 1) off = (int16_t)(off - (off % bytes));
+                    insn->off = off;
+                }
+            }
+        }
+
+        /* Protect R7: ALU/MOV writing to R7 would destroy the map ptr */
+        if (has_map) {
+            if ((cls == BPF_ALU || cls == BPF_ALU64 || cls == BPF_LDX) &&
+                insn->dst_reg == MUT_MAP_PTR_REG) {
+                /* Redirect to R6 */
+                insn->dst_reg = BPF_REG_6;
             }
         }
 
@@ -710,6 +876,29 @@ static inline void repair_program(struct mutation_buf *mb)
             (op == BPF_DIV || op == BPF_MOD) &&
             src_type == BPF_K && insn->imm == 0) {
             insn->imm = 1;
+        }
+
+        /* Fix CALL: if imm_flip corrupted the helper ID, fix to a valid one.
+         * Only allow helpers known to work with SOCKET_FILTER. */
+        if (cls == BPF_JMP && op == BPF_CALL) {
+            int hid = insn->imm;
+            if (hid != BPF_FUNC_get_prandom_u32 &&
+                hid != BPF_FUNC_ktime_get_ns &&
+                hid != BPF_FUNC_get_smp_processor_id &&
+                hid != BPF_FUNC_map_lookup_elem &&
+                hid != BPF_FUNC_map_update_elem &&
+                hid != BPF_FUNC_map_delete_elem) {
+                /* Replace with a safe zero-arg helper */
+                static const int safe_helpers[] = {
+                    BPF_FUNC_get_prandom_u32,
+                    BPF_FUNC_ktime_get_ns,
+                    BPF_FUNC_get_smp_processor_id,
+                };
+                insn->imm = safe_helpers[hid < 0 ? 0 : (hid % 3)];
+            }
+            /* CALL clobbers R0-R5 — mark them as needing re-init */
+            live[0] = 0; live[1] = 0; live[2] = 0;
+            live[3] = 0; live[4] = 0; live[5] = 0;
         }
 
         /* Stack offset repair for LDX/STX with FP base */

@@ -570,7 +570,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
             if (!quiet) {
                 printf("\n!!! JIT DIVERGENCE at seed=%lu !!!\n",
                        (unsigned long)seed);
-                printf("    Unhardened: 0x%x  Hardened: 0x%x\n",
+                printf("    Mode A: 0x%x  Mode B: 0x%x\n",
                        jdiff.retval_a, jdiff.retval_b);
             }
             char fname[256];
@@ -581,7 +581,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
             if (f) {
                 fprintf(f, "JIT DIVERGENCE (mutation mode)\n");
                 fprintf(f, "Seed: %lu\n", (unsigned long)seed);
-                fprintf(f, "Unhardened: 0x%x  Hardened: 0x%x\n",
+                fprintf(f, "Mode A: 0x%x  Mode B: 0x%x\n",
                         jdiff.retval_a, jdiff.retval_b);
                 fprintf(f, "\nProgram (%d insns):\n", insn_cnt);
                 for (int j = 0; j < insn_cnt; j++) {
@@ -608,20 +608,56 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
  */
 static int detect_header_len(const struct bpf_insn *insns, int len)
 {
-    /* Header is a sequence of MOV64_IMM followed by one STX_MEM.
-     * Count leading MOV64_IMM instructions. */
+    /*
+     * Header patterns (in order):
+     *   1. MOV64_IMM (register init)
+     *   2. STX_MEM to FP (stack init)
+     *   3. ST_MEM to FP (map key store)
+     *   4. LD_MAP_FD (2 insns: code=0x18, followed by code=0x00)
+     *   5. MOV64_REG (e.g., R2 = FP)
+     *   6. ALU64_IMM(ADD) (e.g., R2 += -16)
+     *   7. CALL (map_lookup_elem)
+     *   8. JMP_IMM (NULL check)
+     *   9. JMP_A (unconditional jump)
+     *
+     * Scan until we hit an instruction that doesn't match any header pattern.
+     */
     int i = 0;
     while (i < len) {
         uint8_t code = insns[i].code;
+        uint8_t cls = code & 0x07;
+
         if (code == (BPF_ALU64 | BPF_MOV | BPF_K)) {
+            /* MOV64_IMM */
+            i++;
+        } else if (cls == BPF_STX && insns[i].dst_reg == BPF_REG_FP) {
+            /* STX_MEM to stack */
+            i++;
+        } else if (cls == BPF_ST && insns[i].dst_reg == BPF_REG_FP) {
+            /* ST_MEM to stack (key init) */
+            i++;
+        } else if (code == (BPF_LD | BPF_DW | BPF_IMM)) {
+            /* LD_MAP_FD or LD_IMM64 — always 2 insns */
+            i += 2;
+        } else if (code == (BPF_ALU64 | BPF_MOV | BPF_X)) {
+            /* MOV64_REG */
+            i++;
+        } else if (code == (BPF_ALU64 | BPF_ADD | BPF_K)) {
+            /* ALU64_IMM(ADD) */
+            i++;
+        } else if (code == (BPF_JMP | BPF_CALL)) {
+            /* CALL helper */
+            i++;
+        } else if (cls == BPF_JMP &&
+                   (code == (BPF_JMP | BPF_JEQ | BPF_K) ||
+                    code == (BPF_JMP | BPF_JNE | BPF_K) ||
+                    code == (BPF_JMP | BPF_JA) ||
+                    code == (BPF_JMP | BPF_EXIT))) {
+            /* JEQ/JNE_IMM (NULL check), JA (unconditional), or EXIT (NULL path) */
             i++;
         } else {
-            break;
+            break;  /* not a header instruction */
         }
-    }
-    /* Next should be STX_MEM (stack init) */
-    if (i < len && (insns[i].code & 0x07) == BPF_STX) {
-        i++;
     }
     return i;
 }
@@ -645,14 +681,48 @@ static int detect_body_end(const struct bpf_insn *insns, int len)
 
 /* ── Main coverage-guided loop ───────────────────────────────────── */
 
+/* Helper: generate a program using the specified template name.
+ * Returns 0 on success, -1 on error. */
+static int generate_by_template(const char *template_name,
+                                  const struct gen_config *cfg,
+                                  struct gen_result *gen,
+                                  struct rng_state *rng)
+{
+    if (strcmp(template_name, "alu32") == 0)
+        return gen_alu32_bitwise(cfg, gen, rng);
+    if (strcmp(template_name, "boundary") == 0)
+        return gen_32_64_boundary(cfg, gen, rng);
+    if (strcmp(template_name, "micro") == 0)
+        return gen_micro(cfg, gen, rng);
+    if (strcmp(template_name, "random") == 0)
+        return gen_random_body(cfg, gen, rng);
+    /* "all" or unrecognized → mixed */
+    return -2;  /* sentinel: use mixed strategy */
+}
+
 void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
-                                int complexity, int verbose, int quiet)
+                                int complexity, int verbose, int quiet,
+                                const char *template_name)
 {
     /* Create oracle map */
     int oracle_map_fd = bpf_create_oracle_map(64);
     if (oracle_map_fd < 0) {
         perror("Failed to create oracle map");
         return;
+    }
+
+    /* Create fuzz map for PTR_TO_MAP_VALUE generation.
+     * ARRAY map: key=uint32, value=64 bytes, 16 entries.
+     * Pre-populate key 0 with a known pattern so reads return data. */
+    int fuzz_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 64, 16);
+    if (fuzz_map_fd < 0) {
+        fprintf(stderr, "Warning: failed to create fuzz map (%s), "
+                        "map operations disabled\n", strerror(errno));
+    } else {
+        uint32_t key = 0;
+        uint8_t val[64];
+        memset(val, 0xAA, sizeof(val));
+        bpf_map_update_elem(fuzz_map_fd, &key, val, 0);
     }
 
     /* Set up verifier log */
@@ -707,6 +777,9 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
         printf("  JIT diff:      %s\n", jit_diff_enabled ?
                (jit_mode == JIT_DIFF_INTERP_JIT ? "ENABLED (interp vs JIT)" :
                 "ENABLED (harden)") : "disabled");
+        printf("  Fuzz map:      %s\n", fuzz_map_fd >= 0 ? "ENABLED" : "disabled");
+        printf("  Template:      %s\n", template_name);
+        printf("  Mutation ops:  INSERT + REPLACE\n");
         printf("  Press Ctrl+C to stop early\n\n");
     }
 
@@ -736,20 +809,23 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
             gen_config_default(&cfg);
             cfg.seed = seed;
             cfg.oracle_map_fd = -1;  /* no per-insn oracle for mutation mode */
+            cfg.fuzz_map_fd = fuzz_map_fd;
             cfg.complexity = complexity;
 
             struct gen_result gen;
             gen_result_init(&gen);
             rng_init(&rng, seed);
 
-            int template_choice = rng_range(&rng, 10);
-            int rc;
-            if (template_choice < 8) {
-                rc = gen_random_body(&cfg, &gen, &rng);
-            } else if (template_choice < 9) {
-                rc = gen_alu32_bitwise(&cfg, &gen, &rng);
-            } else {
-                rc = gen_32_64_boundary(&cfg, &gen, &rng);
+            int rc = generate_by_template(template_name, &cfg, &gen, &rng);
+            if (rc == -2) {
+                /* "all" mode: mixed strategy */
+                int template_choice = rng_range(&rng, 10);
+                if (template_choice < 8)
+                    rc = gen_random_body(&cfg, &gen, &rng);
+                else if (template_choice < 9)
+                    rc = gen_alu32_bitwise(&cfg, &gen, &rng);
+                else
+                    rc = gen_32_64_boundary(&cfg, &gen, &rng);
             }
             if (rc != 0) continue;
 
@@ -760,6 +836,8 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
             mut_buf.len = gen.prog.len;
             mut_buf.header_len = detect_header_len(gen.prog.insns, gen.prog.len);
             mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len);
+            mut_buf.has_map_ptr = detect_has_map_ptr(
+                gen.prog.insns, mut_buf.header_len, gen.prog.len);
 
             prog_insns = mut_buf.insns;
             prog_len = mut_buf.len;
@@ -777,11 +855,15 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
                 gen_config_default(&cfg);
                 cfg.seed = seed;
                 cfg.oracle_map_fd = -1;
+                cfg.fuzz_map_fd = fuzz_map_fd;
                 cfg.complexity = complexity;
 
                 struct gen_result gen;
+                gen_result_init(&gen);
                 rng_init(&rng, seed);
-                int rc = gen_random_body(&cfg, &gen, &rng);
+                int rc = generate_by_template(template_name, &cfg, &gen, &rng);
+                if (rc == -2)
+                    rc = gen_random_body(&cfg, &gen, &rng);
                 if (rc != 0) continue;
 
                 if (gen.prog.len > CORPUS_MAX_INSNS) continue;
@@ -790,6 +872,8 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
                 mut_buf.len = gen.prog.len;
                 mut_buf.header_len = detect_header_len(gen.prog.insns, gen.prog.len);
                 mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len);
+                mut_buf.has_map_ptr = detect_has_map_ptr(
+                    gen.prog.insns, mut_buf.header_len, gen.prog.len);
             } else {
                 stats.mutate_iters++;
 
@@ -906,4 +990,6 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
         kcov_close(&kcov);
     verifier_log_free(&vlog);
     close(oracle_map_fd);
+    if (fuzz_map_fd >= 0)
+        close(fuzz_map_fd);
 }
