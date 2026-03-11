@@ -315,9 +315,9 @@ static void test_corpus_ordering(void)
         BPF_EXIT_INSN(),
     };
 
-    corpus_push(&c, dummy, 2, 1, 1, 100, 10);   /* cov=10 */
-    corpus_push(&c, dummy, 2, 1, 1, 200, 50);   /* cov=50 */
-    corpus_push(&c, dummy, 2, 1, 1, 300, 30);   /* cov=30 */
+    corpus_push(&c, dummy, 2, 1, 1, 0, 100, 10);   /* cov=10 */
+    corpus_push(&c, dummy, 2, 1, 1, 0, 200, 50);   /* cov=50 */
+    corpus_push(&c, dummy, 2, 1, 1, 0, 300, 30);   /* cov=30 */
 
     CHECK(c.size == 3, "corpus should have 3 entries");
 
@@ -352,7 +352,7 @@ static void test_corpus_max_uses(void)
         BPF_EXIT_INSN(),
     };
 
-    corpus_push(&c, dummy, 2, 1, 1, 100, 10);
+    corpus_push(&c, dummy, 2, 1, 1, 0, 100, 10);
     CHECK(c.size == 1, "should have 1 entry");
 
     /* Pop 24 times — should still be there */
@@ -411,7 +411,7 @@ static void test_mutate_and_repair_smoke(void)
     build_test_program(&mb, 15);
 
     /* Push original to corpus (needed for SPLICE) */
-    corpus_push(&c, mb.insns, mb.len, mb.header_len, mb.body_end, 42, 10);
+    corpus_push(&c, mb.insns, mb.len, mb.header_len, mb.body_end, 0, 42, 10);
 
     struct rng_state rng;
     /* Run 100 iterations with different seeds */

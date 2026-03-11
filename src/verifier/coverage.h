@@ -119,6 +119,7 @@ struct corpus_entry {
     int      len;           /* total instruction count */
     int      header_len;    /* instructions in header (don't mutate) */
     int      body_end;      /* index of first footer instruction */
+    int      subfunc_start; /* index of first subfunc insn, 0 if none */
     uint64_t fingerprint;   /* XOR of all deduplicated PCs */
     uint64_t coverage_size; /* number of unique PCs when loaded */
     int      usage_count;   /* times this entry has been selected */
@@ -191,6 +192,7 @@ static inline void corpus_sift_down(struct corpus *c, int idx)
 static inline bool corpus_push(struct corpus *c,
                                 const struct bpf_insn *insns, int len,
                                 int header_len, int body_end,
+                                int subfunc_start,
                                 uint64_t fingerprint, uint64_t coverage_size)
 {
     if (len > CORPUS_MAX_INSNS) return false;
@@ -210,6 +212,7 @@ static inline bool corpus_push(struct corpus *c,
         e->len = len;
         e->header_len = header_len;
         e->body_end = body_end;
+        e->subfunc_start = subfunc_start;
         e->fingerprint = fingerprint;
         e->coverage_size = coverage_size;
         e->usage_count = 0;
@@ -224,6 +227,7 @@ static inline bool corpus_push(struct corpus *c,
     e->len = len;
     e->header_len = header_len;
     e->body_end = body_end;
+    e->subfunc_start = subfunc_start;
     e->fingerprint = fingerprint;
     e->coverage_size = coverage_size;
     e->usage_count = 0;

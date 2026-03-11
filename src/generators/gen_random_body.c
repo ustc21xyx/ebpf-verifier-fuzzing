@@ -19,6 +19,7 @@
  */
 
 #include "src/generators/generator.h"
+#include <string.h>
 
 /* ── Register liveness tracking ──────────────────────────────────── */
 
@@ -75,18 +76,19 @@ enum insn_category {
     CAT_HELPER_CALL,   /* call a simple BPF helper (prandom/ktime/smp_id) */
     CAT_CTX_LOAD,      /* load from R1 (PTR_TO_CTX / __sk_buff) */
     CAT_ATOMIC,        /* atomic memory ops (XADD/XCHG/CMPXCHG) */
+    CAT_SUBFUNC_CALL,  /* BPF-to-BPF subfunction call (BPF_PSEUDO_CALL) */
     NUM_CATEGORIES
 };
 
 /*
  * Weighted category selection.
- * ~57% ALU, ~13% JMP, ~10% MOV, ~8% MEM, ~4% ptr arith, ~3% helper
- * ~3% ctx load, ~3% atomic
+ * ~55% ALU, ~13% JMP, ~10% MOV, ~8% MEM, ~4% ptr arith, ~3% helper
+ * ~3% ctx load, ~3% atomic, ~4% subfunc call
  */
 static const int category_weights[] = {
-    25, 20, 10, 5, 5, 5, 12, 12, 6, 4, 3, 3, 3
+    25, 20, 10, 5, 5, 5, 12, 12, 6, 4, 3, 3, 3, 5
 };
-#define TOTAL_WEIGHT 113
+#define TOTAL_WEIGHT 118
 
 static enum insn_category pick_category(struct rng_state *rng)
 {
@@ -300,7 +302,8 @@ static int emit_random_insn(struct bpf_prog_builder *pb,
                             int *jump_positions,
                             int *num_jumps,
                             int num_stack_slots,
-                            int has_map_ptr)
+                            int has_map_ptr,
+                            int has_subfunc)
 {
     enum insn_category cat = pick_category(rng);
 
@@ -329,6 +332,10 @@ static int emit_random_insn(struct bpf_prog_builder *pb,
     /* ATOMIC needs a live src register */
     if (cat == CAT_ATOMIC && regs->num_live == 0)
         cat = CAT_MOV_IMM;
+
+    /* SUBFUNC_CALL needs has_subfunc enabled and room for call + restore (8 insns) */
+    if (cat == CAT_SUBFUNC_CALL && (!has_subfunc || remaining_body_insns < 8))
+        cat = CAT_ALU_IMM;
 
     int dst, src, op, is_32bit;
 
@@ -592,8 +599,106 @@ static int emit_random_insn(struct bpf_prog_builder *pb,
             return (stack->num_written == 0) ? 2 : 1;  /* 2 if we had to init stack */
         }
 
+    case CAT_SUBFUNC_CALL:
+        /* BPF-to-BPF subfunction call.
+         * Emit: CALL subfunc, save R0, restore all caller-saved regs.
+         * imm is placeholder (0), will be patched by repatch_subcalls().
+         * R1-R5 and R0 are clobbered by the call (callee frame). */
+        {
+            /* Placeholder PSEUDO_CALL — offset fixed later */
+            prog_builder_emit(pb, BPF_CALL_SUBFUNC(0));
+            /* Save return value to callee-saved register */
+            dst = pick_dst_reg_ex(rng, has_map_ptr);
+            prog_builder_emit(pb, BPF_MOV64_REG(dst, BPF_REG_0));
+            tracker_mark_live(regs, dst);
+            /* Restore all caller-saved regs clobbered by the call */
+            prog_builder_emit(pb, BPF_MOV64_IMM(BPF_REG_0, pick_imm(rng)));
+            prog_builder_emit(pb, BPF_MOV64_IMM(BPF_REG_2, pick_imm(rng)));
+            prog_builder_emit(pb, BPF_MOV64_IMM(BPF_REG_3, pick_imm(rng)));
+            prog_builder_emit(pb, BPF_MOV64_IMM(BPF_REG_4, pick_imm(rng)));
+            prog_builder_emit(pb, BPF_MOV64_IMM(BPF_REG_5, pick_imm(rng)));
+            return 8;
+        }
+
     default:
         return 0;
+    }
+}
+
+/* ── Subfunction generation ──────────────────────────────────────── */
+
+/*
+ * Generate a simple BPF subfunction: 2-5 ALU/MOV insns on R0-R5 + EXIT.
+ * Caller passes R1-R5 as arguments; callee returns via R0.
+ * R6-R9 are callee-saved (preserved across call), so subfunc avoids them.
+ *
+ * Returns number of instructions emitted.
+ */
+static int gen_subfunc(struct bpf_prog_builder *pb, struct rng_state *rng)
+{
+    int body_len = 2 + rng_range(rng, 4);  /* 2-5 insns */
+    int start = pb->len;
+
+    /* Initialize R0 with an immediate value (NOT from R1 which may be a
+     * pointer passed through by the verifier's set_callee_state).
+     * Using imm ensures R0 is a known scalar for safe ALU operations. */
+    prog_builder_emit(pb, BPF_MOV64_IMM(BPF_REG_0, rng_interesting_imm(rng)));
+
+    for (int i = 1; i < body_len; i++) {
+        if (pb->len >= MAX_INSNS - 2)
+            break;
+        int op = alu_all_ops[rng_range(rng, NUM_ALU_OPS)];
+        /* Avoid DIV/MOD for simplicity */
+        if (op == BPF_DIV || op == BPF_MOD)
+            op = BPF_ADD;
+        int32_t imm;
+        if (op == BPF_LSH || op == BPF_RSH || op == BPF_ARSH)
+            imm = (int32_t)rng_range(rng, 32);
+        else
+            imm = rng_interesting_imm(rng);
+
+        /* Alternate ALU32/ALU64 on R0 to stress cross-domain bounds */
+        if (rng_range(rng, 2))
+            prog_builder_emit(pb, BPF_ALU32_IMM(op, BPF_REG_0, imm));
+        else
+            prog_builder_emit(pb, BPF_ALU64_IMM(op, BPF_REG_0, imm));
+    }
+
+    prog_builder_emit(pb, BPF_EXIT_INSN());
+    return pb->len - start;
+}
+
+/*
+ * Patch all BPF_PSEUDO_CALL instructions in the body to point to the
+ * first subfunction (at subfunc_start).
+ * If no PSEUDO_CALL exists but has_subfunc, insert one before the footer.
+ */
+static void repatch_subcalls(struct bpf_prog_builder *pb,
+                              int header_len, int body_end,
+                              int subfunc_start)
+{
+    int found = 0;
+    for (int i = header_len; i < body_end; i++) {
+        struct bpf_insn *insn = &pb->insns[i];
+        if (insn->code == (BPF_JMP | BPF_CALL) &&
+            insn->src_reg == BPF_PSEUDO_CALL) {
+            /* Set imm = target_pc - current_pc - 1 */
+            insn->imm = subfunc_start - i - 1;
+            found = 1;
+        }
+    }
+
+    /* If no PSEUDO_CALL was generated in body, insert one before footer.
+     * We need room: shift footer + subfuncs right by 1. */
+    if (!found && body_end < pb->len && pb->len < MAX_INSNS - 1) {
+        int insert_pos = body_end;
+        memmove(&pb->insns[insert_pos + 1], &pb->insns[insert_pos],
+                (pb->len - insert_pos) * sizeof(struct bpf_insn));
+        pb->insns[insert_pos] = BPF_CALL_SUBFUNC(subfunc_start - insert_pos - 1 + 1);
+        /* +1 because subfunc_start shifted right by 1 */
+        pb->len++;
+        /* Re-fix: the new insn is at insert_pos, subfunc moved to subfunc_start+1 */
+        pb->insns[insert_pos].imm = (subfunc_start + 1) - insert_pos - 1;
     }
 }
 
@@ -695,6 +800,10 @@ int gen_random_body(const struct gen_config *cfg,
         has_map_ptr = 1;
     }
 
+    /* ── Decide on subfunctions (30% of programs) ──────────────── */
+
+    int has_subfunc = (rng_range(rng, 10) < 3) && (pb->len < MAX_INSNS - 50);
+
     /* ── BODY: Random instructions ───────────────────────────────── */
 
     int jump_positions[64];
@@ -705,7 +814,7 @@ int gen_random_body(const struct gen_config *cfg,
             break;
         emit_random_insn(pb, rng, &regs, &stack,
                          body_len - i, jump_positions, &num_jumps,
-                         num_stack_slots, has_map_ptr);
+                         num_stack_slots, has_map_ptr, has_subfunc);
     }
 
     int body_end = pb->len;
@@ -743,6 +852,23 @@ int gen_random_body(const struct gen_config *cfg,
     int result_reg = BPF_REG_6;
     prog_builder_emit(pb, BPF_MOV64_REG(BPF_REG_0, result_reg));
     prog_builder_emit(pb, BPF_EXIT_INSN());
+
+    /* ── SUBFUNCTIONS: appended after main EXIT ──────────────────── */
+
+    if (has_subfunc && pb->len < MAX_INSNS - 20) {
+        int subfunc_start = pb->len;
+
+        /* Generate exactly 1 subfunction.
+         * Multiple subfunctions require each to be reachable (called),
+         * which adds complexity. Single subfunc keeps it simple. */
+        gen_subfunc(pb, rng);
+
+        /* Patch all PSEUDO_CALL imm offsets in body to point to first subfunc.
+         * Scan the entire body region (between body start and body_end).
+         * body_end was set before footer emission, so it marks the start
+         * of the footer (MOV+EXIT). */
+        repatch_subcalls(pb, 0, body_end, subfunc_start);
+    }
 
     return 0;
 }

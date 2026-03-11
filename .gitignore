@@ -8,7 +8,12 @@
 *.o
 
 # Runtime artifacts
+/findings
 /findings/
+/findings_*/
+/harness_*
+/verifier_harness_*
+/tools/dump_programs
 
 # VM artifacts
 /configs/vm-*.log

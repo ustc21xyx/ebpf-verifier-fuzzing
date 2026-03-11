@@ -50,6 +50,31 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
 volatile int running = 1;
 int jit_diff_enabled = 0;  /* set if JIT hardening diff is available */
 
+/* ── SKB-compatible prog types for multi-prog-type fuzzing ───────── */
+
+static const enum bpf_prog_type skb_prog_types[] = {
+    BPF_PROG_TYPE_SOCKET_FILTER,   /*  1 */
+    BPF_PROG_TYPE_SCHED_CLS,       /*  3 */
+    BPF_PROG_TYPE_SCHED_ACT,       /*  4 */
+    BPF_PROG_TYPE_LWT_IN,          /* 10 */
+    BPF_PROG_TYPE_LWT_OUT,         /* 11 */
+    BPF_PROG_TYPE_LWT_XMIT,       /* 12 */
+};
+#define NUM_SKB_PROG_TYPES (int)(sizeof(skb_prog_types) / sizeof(skb_prog_types[0]))
+
+static const char *prog_type_name(enum bpf_prog_type pt)
+{
+    switch (pt) {
+    case BPF_PROG_TYPE_SOCKET_FILTER: return "SOCKET_FILTER";
+    case BPF_PROG_TYPE_SCHED_CLS:    return "SCHED_CLS";
+    case BPF_PROG_TYPE_SCHED_ACT:    return "SCHED_ACT";
+    case BPF_PROG_TYPE_LWT_IN:       return "LWT_IN";
+    case BPF_PROG_TYPE_LWT_OUT:      return "LWT_OUT";
+    case BPF_PROG_TYPE_LWT_XMIT:     return "LWT_XMIT";
+    default:                          return "UNKNOWN";
+    }
+}
+
 static void sigint_handler(int sig)
 {
     (void)sig;
@@ -511,10 +536,13 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
 
         stats.total_iters++;
 
+        /* Pick random prog type */
+        enum bpf_prog_type prog_type = skb_prog_types[rng_range(&rng, NUM_SKB_PROG_TYPES)];
+
         /* Load program */
         verifier_log_reset(&vlog);
         struct prog_load_result res = bpf_prog_load(
-            BPF_PROG_TYPE_SOCKET_FILTER,
+            prog_type,
             gen.prog.insns, gen.prog.len,
             "GPL", &vlog);
 
@@ -534,8 +562,9 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
         }
 
         if (verbose && !quiet) {
-            printf("[%d] seed=%lu gen=%s accepted (%d insns, %d oracle pts)\n",
+            printf("[%d] seed=%lu gen=%s pt=%s accepted (%d insns, %d oracle pts)\n",
                    i, (unsigned long)seed, gen_names[gen_idx],
+                   prog_type_name(prog_type),
                    gen.prog.len, gen.num_oracle_points);
         }
 
@@ -631,7 +660,7 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
             struct witness_candidate *w_cand = &vp_cands[first_witness_idx];
             stats.witness_attempts++;
             struct witness_result wr = run_witness_oracle(
-                gen.prog.insns, gen.prog.len, w_cand);
+                gen.prog.insns, gen.prog.len, w_cand, prog_type);
 
             if (wr.sink_reached)
                 stats.witness_sink_reached++;
@@ -688,7 +717,7 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
             if (cand->wf_flags & (WF_U32_ORDER | WF_S32_ORDER | WF_CROSS_SIGN_U32)) {
                 stats.vprobe_attempts++;
                 struct vprobe_result vp = run_value_probe(
-                    gen.prog.insns, gen.prog.len, cand);
+                    gen.prog.insns, gen.prog.len, cand, prog_type);
 
                 switch (vp.verdict) {
                 case VP_INVERTED_BOUNDS:
@@ -766,7 +795,7 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
             if (cand->wf_flags & (WF_U64_ORDER | WF_S64_ORDER | WF_CROSS_SIGN_U64)) {
                 stats.vprobe_attempts++;
                 struct vprobe_result vp64 = run_value_probe_64(
-                    gen.prog.insns, gen.prog.len, cand);
+                    gen.prog.insns, gen.prog.len, cand, prog_type);
 
                 switch (vp64.verdict) {
                 case VP_INVERTED_BOUNDS:
@@ -844,9 +873,26 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
                              vlog.buf, seed, &stats, verbose);
         }
 
-        /* Run Layer 2 oracle: State Embedding (SEV approach) */
-        struct embedding_result emb = run_state_embedding(
-            gen.prog.insns, gen.prog.len, res.fd, oracle_map_fd);
+        /* Run Layer 2 oracle: State Embedding (SEV approach)
+         * Skip for programs with subfunctions (embedding modifies footer
+         * which would break subfunc layout).
+         * Detect subfunc: find MOV64_REG(R0,Rx)+EXIT footer; if more insns follow, has subfuncs. */
+        int has_subfunc = 0;
+        for (int si = 0; si + 1 < gen.prog.len; si++) {
+            if (gen.prog.insns[si].code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
+                gen.prog.insns[si].dst_reg == BPF_REG_0 &&
+                gen.prog.insns[si + 1].code == (BPF_JMP | BPF_EXIT)) {
+                if (si + 2 < gen.prog.len) has_subfunc = 1;
+                break;
+            }
+        }
+        struct embedding_result emb;
+        if (has_subfunc) {
+            emb.verdict = EMBED_SOUND;  /* skip silently */
+        } else {
+            emb = run_state_embedding(
+                gen.prog.insns, gen.prog.len, res.fd, oracle_map_fd, prog_type);
+        }
 
         switch (emb.verdict) {
         case EMBED_SOUND:
@@ -898,7 +944,7 @@ static void fuzz_loop(int num_iters, uint64_t start_seed,
             struct jit_diff_result jdiff = run_jit_diff_test(
                 gen.prog.insns, gen.prog.len,
                 oracle_map_fd, gen.num_oracle_points,
-                jit_mode);
+                jit_mode, prog_type);
             stats.jit_diff_tests++;
 
             if (jdiff.load_a_ok != jdiff.load_b_ok) {

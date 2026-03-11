@@ -295,7 +295,8 @@ static inline void witness_extract_last_line(const char *log,
 
 static inline struct witness_result
 run_witness_oracle(const struct bpf_insn *orig_insns, int orig_len,
-                   const struct witness_candidate *cand)
+                   const struct witness_candidate *cand,
+                   enum bpf_prog_type prog_type)
 {
     struct witness_result res;
     memset(&res, 0, sizeof(res));
@@ -319,7 +320,7 @@ run_witness_oracle(const struct bpf_insn *orig_insns, int orig_len,
     struct verifier_log vlog_a;
     verifier_log_init(&vlog_a, 1);
     struct prog_load_result load_a = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER,
+        prog_type,
         marker_prog.insns, marker_prog.len,
         "GPL", &vlog_a);
 
@@ -347,7 +348,7 @@ run_witness_oracle(const struct bpf_insn *orig_insns, int orig_len,
     struct verifier_log vlog_b;
     verifier_log_init(&vlog_b, 1);
     struct prog_load_result load_b = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER,
+        prog_type,
         illegal_prog.insns, illegal_prog.len,
         "GPL", &vlog_b);
     res.illegal_load_ok = load_b.accepted ? 1 : 0;
@@ -456,7 +457,8 @@ static inline int build_value_probe(const struct bpf_insn *orig_insns,
  */
 static inline struct vprobe_result
 run_value_probe(const struct bpf_insn *orig_insns, int orig_len,
-                const struct witness_candidate *cand)
+                const struct witness_candidate *cand,
+                enum bpf_prog_type prog_type)
 {
     struct vprobe_result res;
     memset(&res, 0, sizeof(res));
@@ -480,7 +482,7 @@ run_value_probe(const struct bpf_insn *orig_insns, int orig_len,
     struct verifier_log vlog;
     verifier_log_init(&vlog, 0);
     struct prog_load_result load = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER,
+        prog_type,
         probe.insns, probe.len,
         "GPL", &vlog);
 
@@ -647,7 +649,8 @@ static inline int build_value_probe_64(const struct bpf_insn *orig_insns,
  */
 static inline struct vprobe_result
 run_value_probe_64(const struct bpf_insn *orig_insns, int orig_len,
-                   const struct witness_candidate *cand)
+                   const struct witness_candidate *cand,
+                   enum bpf_prog_type prog_type)
 {
     struct vprobe_result res;
     memset(&res, 0, sizeof(res));
@@ -683,7 +686,7 @@ run_value_probe_64(const struct bpf_insn *orig_insns, int orig_len,
     struct verifier_log vlog;
     verifier_log_init(&vlog, 0);
     struct prog_load_result load = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER,
+        prog_type,
         probe.insns, probe.len,
         "GPL", &vlog);
 

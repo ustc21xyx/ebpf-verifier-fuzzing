@@ -311,6 +311,14 @@ struct bpf_insn {
 #define BPF_EMIT_CALL(FUNC)                                     \
     BPF_RAW_INSN(BPF_JMP | BPF_CALL, 0, 0, 0, (FUNC))
 
+/* BPF-to-BPF subfunction call (src_reg=1 = pseudo call, imm=pc-relative offset) */
+#ifndef BPF_PSEUDO_CALL
+#define BPF_PSEUDO_CALL  1
+#endif
+
+#define BPF_CALL_SUBFUNC(OFFSET)                                \
+    BPF_RAW_INSN(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, (OFFSET))
+
 #define BPF_EXIT_INSN()                                         \
     BPF_RAW_INSN(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
 

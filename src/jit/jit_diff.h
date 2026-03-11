@@ -126,7 +126,8 @@ static inline bool jit_diff_interp_available(void)
 static inline struct jit_diff_result
 run_jit_diff_test(const struct bpf_insn *insns, int insn_cnt,
                   int oracle_map_fd, int num_oracle_keys,
-                  enum jit_diff_mode mode)
+                  enum jit_diff_mode mode,
+                  enum bpf_prog_type prog_type)
 {
     struct jit_diff_result res = {0};
     const char *sysctl_path;
@@ -152,7 +153,7 @@ run_jit_diff_test(const struct bpf_insn *insns, int insn_cnt,
     verifier_log_init(&vlog_a, 0);  /* no verbose log needed */
 
     struct prog_load_result load_a = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER, insns, insn_cnt, "GPL", &vlog_a);
+        prog_type, insns, insn_cnt, "GPL", &vlog_a);
     verifier_log_free(&vlog_a);
 
     res.load_a_ok = load_a.accepted;
@@ -193,7 +194,7 @@ run_jit_diff_test(const struct bpf_insn *insns, int insn_cnt,
     verifier_log_init(&vlog_b, 0);
 
     struct prog_load_result load_b = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER, insns, insn_cnt, "GPL", &vlog_b);
+        prog_type, insns, insn_cnt, "GPL", &vlog_b);
     verifier_log_free(&vlog_b);
 
     res.load_b_ok = load_b.accepted;

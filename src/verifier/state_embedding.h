@@ -282,7 +282,8 @@ static inline int build_embedded_program(
  */
 static inline struct embedding_result
 run_state_embedding(const struct bpf_insn *orig_insns, int orig_len,
-                    int orig_prog_fd, int oracle_map_fd)
+                    int orig_prog_fd, int oracle_map_fd,
+                    enum bpf_prog_type prog_type)
 {
     struct embedding_result res = { .verdict = EMBED_ERROR };
 
@@ -332,7 +333,7 @@ run_state_embedding(const struct bpf_insn *orig_insns, int orig_len,
     verifier_log_init(&vlog, 1);
 
     struct prog_load_result load = bpf_prog_load(
-        BPF_PROG_TYPE_SOCKET_FILTER,
+        prog_type,
         embedded.insns, embedded.len,
         "GPL", &vlog);
 

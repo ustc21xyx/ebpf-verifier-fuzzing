@@ -190,6 +190,7 @@ struct mutation_buf {
     int header_len;
     int body_end;
     int has_map_ptr;    /* header contains map_lookup_elem → R7 = PTR_TO_MAP_VALUE */
+    int subfunc_start;  /* index of first subfunc insn, 0 if none */
 };
 
 /*
@@ -208,6 +209,33 @@ static inline int detect_has_map_ptr(const struct bpf_insn *insns,
     return 0;
 }
 
+/*
+ * Detect the start of subfunctions in a program.
+ * Subfunctions are placed after the main function's footer (MOV+EXIT).
+ * The main footer is: MOV64_REG(R0, Rx) + EXIT.
+ *
+ * We find this pattern (skipping early EXIT in headers, e.g., map NULL path).
+ * If there are instructions after the main EXIT, they are subfunctions.
+ *
+ * Returns the index of the first subfunc instruction, or 0 if none.
+ */
+static inline int detect_subfunc_start(const struct bpf_insn *insns, int len)
+{
+    /* Scan for MOV64_REG(R0, Rx) + EXIT pattern.
+     * The main footer is the first such pattern after the header. */
+    for (int i = 0; i + 1 < len; i++) {
+        if (insns[i].code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
+            insns[i].dst_reg == BPF_REG_0 &&
+            insns[i + 1].code == (BPF_JMP | BPF_EXIT)) {
+            /* Found main footer at i, i+1 */
+            if (i + 2 < len)
+                return i + 2;
+            return 0;  /* no subfunctions */
+        }
+    }
+    return 0;
+}
+
 static inline void mutation_buf_from_corpus(struct mutation_buf *mb,
                                              const struct corpus_entry *e)
 {
@@ -216,6 +244,7 @@ static inline void mutation_buf_from_corpus(struct mutation_buf *mb,
     mb->header_len = e->header_len;
     mb->body_end = e->body_end;
     mb->has_map_ptr = detect_has_map_ptr(e->insns, e->header_len, e->len);
+    mb->subfunc_start = e->subfunc_start;
 }
 
 /* Body length helpers */
@@ -879,26 +908,46 @@ static inline void repair_program(struct mutation_buf *mb)
         }
 
         /* Fix CALL: if imm_flip corrupted the helper ID, fix to a valid one.
-         * Only allow helpers known to work with SOCKET_FILTER. */
+         * Only allow helpers known to work with SOCKET_FILTER.
+         * BPF_PSEUDO_CALL (src_reg=1) is a subfunction call — leave it alone
+         * but validate the offset points within the program. */
         if (cls == BPF_JMP && op == BPF_CALL) {
-            int hid = insn->imm;
-            if (hid != BPF_FUNC_get_prandom_u32 &&
-                hid != BPF_FUNC_ktime_get_ns &&
-                hid != BPF_FUNC_get_smp_processor_id &&
-                hid != BPF_FUNC_map_lookup_elem &&
-                hid != BPF_FUNC_map_update_elem &&
-                hid != BPF_FUNC_map_delete_elem) {
-                /* Replace with a safe zero-arg helper */
-                static const int safe_helpers[] = {
-                    BPF_FUNC_get_prandom_u32,
-                    BPF_FUNC_ktime_get_ns,
-                    BPF_FUNC_get_smp_processor_id,
-                };
-                insn->imm = safe_helpers[hid < 0 ? 0 : (hid % 3)];
+            if (insn->src_reg == BPF_PSEUDO_CALL) {
+                /* Subfunction call: validate imm points within program.
+                 * Target PC = i + insn->imm + 1.
+                 * If out of bounds, fix to point to body_end (where subfuncs start).
+                 * repatch_subcalls in mutation_engine will re-fix these. */
+                int target = i + insn->imm + 1;
+                if (target < 0 || target >= mb->len) {
+                    /* Point to after body_end (where subfunctions should be) */
+                    if (mb->body_end < mb->len)
+                        insn->imm = mb->body_end + 2 - i - 1;  /* +2 to skip footer */
+                    else
+                        insn->imm = mb->len - 1 - i - 1;
+                }
+                /* CALL clobbers R0-R5 */
+                live[0] = 0; live[1] = 0; live[2] = 0;
+                live[3] = 0; live[4] = 0; live[5] = 0;
+            } else {
+                int hid = insn->imm;
+                if (hid != BPF_FUNC_get_prandom_u32 &&
+                    hid != BPF_FUNC_ktime_get_ns &&
+                    hid != BPF_FUNC_get_smp_processor_id &&
+                    hid != BPF_FUNC_map_lookup_elem &&
+                    hid != BPF_FUNC_map_update_elem &&
+                    hid != BPF_FUNC_map_delete_elem) {
+                    /* Replace with a safe zero-arg helper */
+                    static const int safe_helpers[] = {
+                        BPF_FUNC_get_prandom_u32,
+                        BPF_FUNC_ktime_get_ns,
+                        BPF_FUNC_get_smp_processor_id,
+                    };
+                    insn->imm = safe_helpers[hid < 0 ? 0 : (hid % 3)];
+                }
+                /* CALL clobbers R0-R5 — mark them as needing re-init */
+                live[0] = 0; live[1] = 0; live[2] = 0;
+                live[3] = 0; live[4] = 0; live[5] = 0;
             }
-            /* CALL clobbers R0-R5 — mark them as needing re-init */
-            live[0] = 0; live[1] = 0; live[2] = 0;
-            live[3] = 0; live[4] = 0; live[5] = 0;
         }
 
         /* Stack offset repair for LDX/STX with FP base */

@@ -43,6 +43,37 @@
 extern volatile int running;
 extern int jit_diff_enabled;
 
+/* ── SKB-compatible prog types for multi-prog-type fuzzing ───────── */
+
+/*
+ * All these types use __sk_buff as ctx, support bpf_prog_test_run_skb,
+ * and don't require expected_attach_type or attach fd.
+ * Changing prog_type exercises different is_valid_access() and helper
+ * whitelists in the verifier without any generator changes.
+ */
+static const enum bpf_prog_type skb_prog_types[] = {
+    BPF_PROG_TYPE_SOCKET_FILTER,   /*  1 */
+    BPF_PROG_TYPE_SCHED_CLS,       /*  3 */
+    BPF_PROG_TYPE_SCHED_ACT,       /*  4 */
+    BPF_PROG_TYPE_LWT_IN,          /* 10 */
+    BPF_PROG_TYPE_LWT_OUT,         /* 11 */
+    BPF_PROG_TYPE_LWT_XMIT,       /* 12 */
+};
+#define NUM_SKB_PROG_TYPES (int)(sizeof(skb_prog_types) / sizeof(skb_prog_types[0]))
+
+static const char *prog_type_name(enum bpf_prog_type pt)
+{
+    switch (pt) {
+    case BPF_PROG_TYPE_SOCKET_FILTER: return "SOCKET_FILTER";
+    case BPF_PROG_TYPE_SCHED_CLS:    return "SCHED_CLS";
+    case BPF_PROG_TYPE_SCHED_ACT:    return "SCHED_ACT";
+    case BPF_PROG_TYPE_LWT_IN:       return "LWT_IN";
+    case BPF_PROG_TYPE_LWT_OUT:      return "LWT_OUT";
+    case BPF_PROG_TYPE_LWT_XMIT:     return "LWT_XMIT";
+    default:                          return "UNKNOWN";
+    }
+}
+
 /* ── Statistics ──────────────────────────────────────────────────── */
 
 struct mutation_stats {
@@ -395,7 +426,9 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
                               uint64_t seed,
                               struct mutation_stats *stats,
                               int verbose, int quiet,
-                              enum jit_diff_mode jit_mode)
+                              enum jit_diff_mode jit_mode,
+                              enum bpf_prog_type prog_type,
+                              int has_subfunc)
 {
     /* Layer 0: Well-formedness — collect ALL VP-eligible candidates */
     struct parsed_verifier_log plog;
@@ -444,7 +477,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
     if (first_witness_idx >= 0) {
         struct witness_candidate *w_cand = &vp_cands[first_witness_idx];
         stats->witness_attempts++;
-        struct witness_result wr = run_witness_oracle(insns, insn_cnt, w_cand);
+        struct witness_result wr = run_witness_oracle(insns, insn_cnt, w_cand, prog_type);
 
         if (wr.sink_reached)
             stats->witness_sink_reached++;
@@ -497,7 +530,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
         /* 32-bit VP for u32/s32 inversions and cross-sign */
         if (cand->wf_flags & (WF_U32_ORDER | WF_S32_ORDER | WF_CROSS_SIGN_U32)) {
             stats->vprobe_attempts++;
-            struct vprobe_result vp = run_value_probe(insns, insn_cnt, cand);
+            struct vprobe_result vp = run_value_probe(insns, insn_cnt, cand, prog_type);
             process_vp_verdict(stats, &vp, cand, insns, insn_cnt,
                                seed, vlog_buf, quiet, 0);
         }
@@ -505,15 +538,21 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
         /* 64-bit VP for u64/s64 inversions and cross-sign */
         if (cand->wf_flags & (WF_U64_ORDER | WF_S64_ORDER | WF_CROSS_SIGN_U64)) {
             stats->vprobe_attempts++;
-            struct vprobe_result vp64 = run_value_probe_64(insns, insn_cnt, cand);
+            struct vprobe_result vp64 = run_value_probe_64(insns, insn_cnt, cand, prog_type);
             process_vp_verdict(stats, &vp64, cand, insns, insn_cnt,
                                seed, vlog_buf, quiet, 1);
         }
     }
 
-    /* Layer 2: State Embedding */
-    struct embedding_result emb = run_state_embedding(
-        insns, insn_cnt, prog_fd, oracle_map_fd);
+    /* Layer 2: State Embedding — skip for subfunc programs (embedding
+     * modifies the footer, which would break subfunc layout) */
+    struct embedding_result emb;
+    if (has_subfunc) {
+        emb.verdict = EMBED_SOUND;  /* skip silently, don't count as error */
+    } else {
+        emb = run_state_embedding(
+            insns, insn_cnt, prog_fd, oracle_map_fd, prog_type);
+    }
 
     switch (emb.verdict) {
     case EMBED_SOUND:
@@ -555,7 +594,7 @@ static void run_oracle_stack(const struct bpf_insn *insns, int insn_cnt,
     /* Layer 3: JIT Differential */
     if (jit_diff_enabled) {
         struct jit_diff_result jdiff = run_jit_diff_test(
-            insns, insn_cnt, oracle_map_fd, 0, jit_mode);
+            insns, insn_cnt, oracle_map_fd, 0, jit_mode, prog_type);
         stats->jit_diff_tests++;
 
         if (jdiff.load_a_ok != jdiff.load_b_ok) {
@@ -662,9 +701,27 @@ static int detect_header_len(const struct bpf_insn *insns, int len)
     return i;
 }
 
-static int detect_body_end(const struct bpf_insn *insns, int len)
+static int detect_body_end(const struct bpf_insn *insns, int len,
+                            int subfunc_start)
 {
-    /* Footer is: MOV64_REG(R0, Rx) + EXIT at the end */
+    /* If subfunctions exist, the main footer is right before subfunc_start.
+     * Footer = MOV64_REG(R0, Rx) + EXIT, so body_end = subfunc_start - 2. */
+    if (subfunc_start > 0 && subfunc_start <= len) {
+        if (subfunc_start >= 2 &&
+            insns[subfunc_start - 1].code == (BPF_JMP | BPF_EXIT) &&
+            insns[subfunc_start - 2].code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
+            insns[subfunc_start - 2].dst_reg == BPF_REG_0) {
+            return subfunc_start - 2;
+        }
+        /* Fallback: footer is just EXIT */
+        if (subfunc_start >= 1 &&
+            insns[subfunc_start - 1].code == (BPF_JMP | BPF_EXIT)) {
+            return subfunc_start - 1;
+        }
+        return subfunc_start;
+    }
+
+    /* No subfunctions: footer is at the end */
     if (len >= 2) {
         if (insns[len - 1].code == (BPF_JMP | BPF_EXIT) &&
             insns[len - 2].code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
@@ -792,7 +849,7 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
 
         const struct bpf_insn *prog_insns;
         int prog_len;
-        int header_len = 0, body_end_idx = 0;
+        int header_len = 0, body_end_idx = 0, subfunc_start_idx = 0;
         int is_mutated = 0;
 
         if (i < seed_phase_end) {
@@ -835,7 +892,9 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
                    gen.prog.len * sizeof(struct bpf_insn));
             mut_buf.len = gen.prog.len;
             mut_buf.header_len = detect_header_len(gen.prog.insns, gen.prog.len);
-            mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len);
+            mut_buf.subfunc_start = detect_subfunc_start(gen.prog.insns, gen.prog.len);
+            mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len,
+                                                mut_buf.subfunc_start);
             mut_buf.has_map_ptr = detect_has_map_ptr(
                 gen.prog.insns, mut_buf.header_len, gen.prog.len);
 
@@ -843,6 +902,7 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
             prog_len = mut_buf.len;
             header_len = mut_buf.header_len;
             body_end_idx = mut_buf.body_end;
+            subfunc_start_idx = mut_buf.subfunc_start;
 
         } else {
             /* ── Phase 2: Mutation ───────────────────────────────── */
@@ -871,7 +931,9 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
                        gen.prog.len * sizeof(struct bpf_insn));
                 mut_buf.len = gen.prog.len;
                 mut_buf.header_len = detect_header_len(gen.prog.insns, gen.prog.len);
-                mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len);
+                mut_buf.subfunc_start = detect_subfunc_start(gen.prog.insns, gen.prog.len);
+                mut_buf.body_end = detect_body_end(gen.prog.insns, gen.prog.len,
+                                                    mut_buf.subfunc_start);
                 mut_buf.has_map_ptr = detect_has_map_ptr(
                     gen.prog.insns, mut_buf.header_len, gen.prog.len);
             } else {
@@ -893,9 +955,13 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
             prog_len = mut_buf.len;
             header_len = mut_buf.header_len;
             body_end_idx = mut_buf.body_end;
+            subfunc_start_idx = mut_buf.subfunc_start;
         }
 
         stats.total_iters++;
+
+        /* ── Pick random prog type ───────────────────────────────── */
+        enum bpf_prog_type prog_type = skb_prog_types[rng_range(&rng, NUM_SKB_PROG_TYPES)];
 
         /* ── Load program (with optional KCOV) ───────────────────── */
         verifier_log_reset(&vlog);
@@ -906,7 +972,7 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
         }
 
         struct prog_load_result res = bpf_prog_load(
-            BPF_PROG_TYPE_SOCKET_FILTER,
+            prog_type,
             prog_insns, prog_len,
             "GPL", &vlog);
 
@@ -952,22 +1018,26 @@ void coverage_guided_fuzz_loop(int num_iters, uint64_t start_seed,
         /* Add to corpus if interesting */
         if (is_interesting && prog_len <= CORPUS_MAX_INSNS) {
             corpus_push(&corpus, prog_insns, prog_len,
-                        header_len, body_end_idx, fp, cov_size);
+                        header_len, body_end_idx, subfunc_start_idx,
+                        fp, cov_size);
             stats.corpus_additions++;
         }
 
         if (verbose && !quiet) {
-            printf("[%d] seed=%lu %s accepted (%d insns) "
+            printf("[%d] seed=%lu %s pt=%s accepted (%d insns%s) "
                    "cov=%" PRIu64 " new=%" PRIu64 " corpus=%d\n",
                    i, (unsigned long)seed,
                    is_mutated ? "mutated" : "fresh",
-                   prog_len, cov_size, new_bits, corpus.size);
+                   prog_type_name(prog_type),
+                   prog_len, subfunc_start_idx > 0 ? " +subfunc" : "",
+                   cov_size, new_bits, corpus.size);
         }
 
         /* ── Run oracle stack ────────────────────────────────────── */
         run_oracle_stack(prog_insns, prog_len, res.fd, oracle_map_fd,
                           vlog.buf, seed, &stats, verbose, quiet,
-                          jit_mode);
+                          jit_mode, prog_type,
+                          subfunc_start_idx > 0);
 
         bpf_close_fd(res.fd);
 
